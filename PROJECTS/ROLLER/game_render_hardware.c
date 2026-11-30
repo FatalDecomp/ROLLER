@@ -36,6 +36,7 @@ static inline int hw_d2i(double d) {
 #define GAME_RENDER_HW_MAX_CAR_DRAWS 32  /* 16 cars × up to 2 draws each */
 #define GRHW_ANIM_FRAMES             5   /* wheel animation frames: 0-3 rolling, 4 = high-speed
                                             * (control.c sets byWheelAnimationFrame=4 at >=300 speed) */
+#define GRHW_SHADOW_QUAD_INDICES     6
 
 /* --------------------------------------------------------------------------
  * Vertex layout matching SceneGPUMeshVertex in menu_render_gpu.c (same
@@ -230,6 +231,24 @@ static uint32 resolve_car_tex(uint32 rawTex, tAnimation *pAnms, int animFrame, i
     return rawTex;
 }
 
+/* Shadow footprint in car space: same X extents as the hitbox but narrower in
+ * Y to match the SW renderer, which uses carpoint corners narrowed by 50 units
+ * on each side (car.c:1149-1152, design index <= 7 only).
+ * Uses hitbox values directly -- CarBaseX/Y are design-0-only globals and may
+ * be 0 at first-draw time.  Hitbox is always valid (CalcCarSizes). */
+static void car_shadow_footprint(int designIdx, float x[4], float y[4])
+{
+    const tVec3 *hb = CarBox.hitboxAy[designIdx];
+    /* hb[0]=(front,right), hb[1]=(rear,right), hb[2]=(rear,left), hb[3]=(front,left) */
+    float fYAdj = (designIdx <= 7) ? 50.0f : 0.0f;
+    float fYLS  = hb[0].fY + fYAdj;   /* right edge, pull inward (+) */
+    float fYHS  = hb[3].fY - fYAdj;   /* left edge, pull inward (−) */
+    for (int k = 0; k < 4; k++)
+        x[k] = hb[k].fX;
+    y[0] = y[1] = fYLS;
+    y[2] = y[3] = fYHS;
+}
+
 /* Build vertex/index buffers for one car design. */
 static bool build_car_mesh(SDL_GPUDevice *dev, int carIdx,
                             const tColor *pal, GRHWCarMesh *out)
@@ -259,7 +278,7 @@ static bool build_car_mesh(SDL_GPUDevice *dev, int carIdx,
 
     if (!coords || !pols || numPols == 0) return false;
 
-    /* *2 for front + back faces per polygon (pBacks[]) */
+    /* *2 for front + back faces per polygon (pBacks[]), plus two shadow quads */
     GRHWMeshVertex *vertices = calloc((size_t)(numPols * 8 + 8), sizeof(GRHWMeshVertex));
     uint32         *indices  = calloc((size_t)(numPols * 12 + 12), sizeof(uint32));
     if (!vertices || !indices) {
@@ -418,36 +437,38 @@ static bool build_car_mesh(SDL_GPUDevice *dev, int carIdx,
 
     if (animFrame == 0) out->bodyIndexCount = idxCount;
 
-    /* Shadow quad: same X extents as the hitbox but narrower in Y to match
-     * the SW renderer, which uses carpoint corners narrowed by 50 units on
-     * each side (car.c:1149-1152, design index ≤ 7 only).
-     * Use hitbox values directly — CarBaseX/Y are design-0-only globals and
-     * may be 0 at first-draw time.  Hitbox is always valid (CalcCarSizes). */
+    /* Two shadow quads follow the body, GRHW_SHADOW_QUAD_INDICES each:
+     *  1. airborne: the car-space footprint at the hitbox bottom.
+     *  2. grounded: corners at the origin and the three unit axes, which
+     *     shadow_corner_matrix() maps onto four points on the ground. */
     {
-        const tVec3 *hb = CarBox.hitboxAy[designIdx];
-        /* hb[0]=(front,right), hb[1]=(rear,right), hb[2]=(rear,left), hb[3]=(front,left) */
-        float fYAdj = (designIdx <= 7) ? 50.0f : 0.0f;
-        float fYLS  = hb[0].fY + fYAdj;   /* right edge, pull inward (+) */
-        float fYHS  = hb[3].fY - fYAdj;   /* left edge, pull inward (−) */
-        float fShadowZ = hb[0].fZ;
-        float sx[4] = { hb[0].fX, hb[1].fX, hb[2].fX, hb[3].fX };
-        float sy[4] = { fYLS,     fYLS,      fYHS,     fYHS     };
-        int shadowBase = vertCount;
-        for (int k = 0; k < 4; k++) {
-            GRHWMeshVertex *mv = &vertices[vertCount++];
-            mv->position[0] = sx[k];
-            mv->position[1] = sy[k];
-            mv->position[2] = fShadowZ;
-            mv->uv[0] = whiteU; mv->uv[1] = whiteV;
-            mv->color[0] = 0.0f; mv->color[1] = 0.0f;
-            mv->color[2] = 0.0f; mv->color[3] = 0.5f;
+        float footX[4], footY[4];
+        car_shadow_footprint(designIdx, footX, footY);
+        float fShadowZ = CarBox.hitboxAy[designIdx][0].fZ;
+        const float shadowQuads[2][4][3] = {
+            { { footX[0], footY[0], fShadowZ }, { footX[1], footY[1], fShadowZ },
+              { footX[2], footY[2], fShadowZ }, { footX[3], footY[3], fShadowZ } },
+            { { 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f },
+              { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } },
+        };
+        for (int q = 0; q < 2; q++) {
+            int shadowBase = vertCount;
+            for (int k = 0; k < 4; k++) {
+                GRHWMeshVertex *mv = &vertices[vertCount++];
+                mv->position[0] = shadowQuads[q][k][0];
+                mv->position[1] = shadowQuads[q][k][1];
+                mv->position[2] = shadowQuads[q][k][2];
+                mv->uv[0] = whiteU; mv->uv[1] = whiteV;
+                mv->color[0] = 0.0f; mv->color[1] = 0.0f;
+                mv->color[2] = 0.0f; mv->color[3] = 0.5f;
+            }
+            indices[idxCount++] = (uint32)(shadowBase + 0);
+            indices[idxCount++] = (uint32)(shadowBase + 1);
+            indices[idxCount++] = (uint32)(shadowBase + 2);
+            indices[idxCount++] = (uint32)(shadowBase + 0);
+            indices[idxCount++] = (uint32)(shadowBase + 2);
+            indices[idxCount++] = (uint32)(shadowBase + 3);
         }
-        indices[idxCount++] = (uint32)(shadowBase + 0);
-        indices[idxCount++] = (uint32)(shadowBase + 1);
-        indices[idxCount++] = (uint32)(shadowBase + 2);
-        indices[idxCount++] = (uint32)(shadowBase + 0);
-        indices[idxCount++] = (uint32)(shadowBase + 2);
-        indices[idxCount++] = (uint32)(shadowBase + 3);
     }
 
     out->vertexBufs[animFrame] = scene_render_gpu_upload_buffer(dev, SDL_GPU_BUFFERUSAGE_VERTEX,
@@ -519,6 +540,109 @@ static void chunk_model_matrix(float M[16], const tData *d)
     M[13]=-d->pointAy[3].fY;
     M[14]=-d->pointAy[3].fZ;
     M[15]=1.0f;
+}
+
+/* ==========================================================================
+ * Grounded car shadow
+ * ========================================================================== */
+
+/* True when the car sits under a roofed section (surface type 5/6/9), below its
+ * roof height, on whichever side of the centerline it is (car.c:1317-1329). */
+static bool shadow_in_tunnel(int chunk, float localY, float localZ)
+{
+    const tData *d = &localdata[chunk];
+    const tTrackInfo *ti = &TrackInfo[chunk];
+    int iSurface;
+    if (localY <= 0.0f) {
+        if (localY <= -d->fTrackHalfWidth) return false;
+        iSurface = ti->iRightSurfaceType;
+    } else {
+        if (localY >= d->fTrackHalfWidth) return false;
+        iSurface = ti->iLeftSurfaceType;
+    }
+    return (iSurface == 5 || iSurface == 6 || iSurface == 9) && localZ < ti->fRoofHeight;
+}
+
+/* Chunk-local shadow corners of a car on the track. Each corner takes the height
+ * of the ground beneath it, so the shadow follows banked shoulders at any
+ * heading. The height source is chosen as in car.c:1339-1407, with two
+ * differences:
+ *  - SW only ever lowers a corner to that height. Here it is set outright,
+ *    because a corner left under the surface would fail the depth test.
+ *  - SW's de-banked fallback (car.c:1409-1431) is not mirrored: it reads
+ *    carworld[], which the grounded path has not filled for this car by then.
+ *    Such corners use getbankz(). */
+static void grounded_shadow_corners(int carIdx, int chunk, int designIdx,
+                                    const GameRenderCarPose *pose,
+                                    float corners[4][3])
+{
+    static const float kToRad = (float)(2.0 * 3.14159265358979) / 16384.0f;
+    float CY = cosf((float)pose->yaw * kToRad), SY = sinf((float)pose->yaw * kToRad);
+    float footX[4], footY[4], posedZ[4];
+    car_shadow_footprint(designIdx, footX, footY);
+
+    /* Yaw alone places the footprint, so it neither mirrors when the car rolls
+     * over nor collapses when pitch reaches 90 deg. The fully rotated corner
+     * height is only used by the on-track test below. */
+    float Mpose[16];
+    car_model_matrix(Mpose, pose);
+    for (int k = 0; k < 4; k++) {
+        corners[k][0] = pose->position.fX + CY * footX[k] - SY * footY[k];
+        corners[k][1] = pose->position.fY + SY * footX[k] + CY * footY[k];
+        posedZ[k] = Mpose[2] * footX[k] + Mpose[6] * footY[k] + pose->position.fZ;
+    }
+
+    const tData *d = &localdata[chunk];
+    const tTrackInfo *ti = &TrackInfo[chunk];
+    float fLeftEdge  =  d->fTrackHalfWidth + ti->fLShoulderWidth;
+    float fRightEdge = -d->fTrackHalfWidth - ti->fRShoulderWidth;
+    bool tunnel = shadow_in_tunnel(chunk, pose->position.fY, pose->position.fZ);
+    int iGroundColorType = GroundColour[chunk][2];
+
+    if (iGroundColorType == -2) {
+        for (int k = 0; k < 4; k++) {
+            float x = corners[k][0], y = corners[k][1];
+            if (tunnel)
+                corners[k][2] = (float)getroadz(x, y, chunk);
+            else if (y > fLeftEdge || y < fRightEdge)
+                corners[k][2] = (float)getbankz(y, chunk, NULL);
+            else
+                corners[k][2] = (float)getgroundz(x, y, chunk);
+        }
+        return;
+    }
+
+    bool onTrack = (iGroundColorType == -1);
+    bool solidLane = (TrakColour[chunk][Car[carIdx].iLaneType] & SURFACE_FLAG_SKIP_RENDER) == 0;
+    for (int k = 0; k < 4; k++) {
+        float x = corners[k][0], y = corners[k][1];
+        corners[k][2] = tunnel ? (float)getroadz(x, y, chunk)
+                               : (float)getgroundz(x, y, chunk);
+        if (solidLane && y <= fLeftEdge && y >= fRightEdge && corners[k][2] - 400.0f <= posedZ[k])
+            onTrack = true;
+    }
+    if (onTrack) return;
+
+    for (int k = 0; k < 4; k++) {
+        float x = corners[k][0], y = corners[k][1];
+        corners[k][2] = tunnel ? (float)getroadz(x, y, chunk)
+                               : (float)getbankz(y, chunk, NULL);
+    }
+}
+
+/* Column-major model matrix taking the grounded shadow quad's vertices (origin,
+ * +X, +Y, +Z) to corners[0..3]. The corners need not be coplanar, and the two
+ * triangles share their diagonal exactly. */
+static void shadow_corner_matrix(float M[16], float corners[4][3])
+{
+    for (int row = 0; row < 3; row++) {
+        M[ 0 + row] = corners[1][row] - corners[0][row];
+        M[ 4 + row] = corners[2][row] - corners[0][row];
+        M[ 8 + row] = corners[3][row] - corners[0][row];
+        M[12 + row] = corners[0][row];
+    }
+    M[3] = M[7] = M[11] = 0.0f;
+    M[15] = 1.0f;
 }
 
 /* ==========================================================================
@@ -625,53 +749,18 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
             vertBuf, mesh->indexBuf, mesh->atlas,
             0, mesh->bodyIndexCount, mvp);
 
-        /* Shadow: use physical pose (no camera lean offsets) so shadow corners
-         * stay exactly on the road surface.  adjPose tilts the quad slightly
-         * off-road, letting it pass depth-test through barriers.
-         *
-         * Rotation: rebuilt using YAW ONLY (pitch/roll dropped) so the quad's
-         * footprint doesn't rotate/mirror with the car's own roll (corkscrew
-         * sections, cars resting flipped) -- car_model_matrix's full rotation
-         * would otherwise flip the quad's in-plane spread at roll=180.
-         *
-         * Translation: pose->position.fZ is not a world height -- it is
-         * height above whichever point of the car is currently touching the
-         * ground, referenced from the car's hitbox origin.  For an upright
-         * car that's the hitbox BOTTOM (fZLow, index 0) and pose.fZ sits near
-         * 0.  For a car resting on its roof, physics keeps the same
-         * reference point but the touching surface is now the hitbox TOP
-         * (fHitboxTop, index 4) -- pose.fZ then reads ~ the car's full
-         * height (confirmed via logging: ~410 units while resting flipped,
-         * ~0 while grounded normally), which used to leak straight into the
-         * shadow's height and made it float up around wheel-level instead of
-         * sitting on the ground.  Selecting the offset by orientation cancels
-         * that out in both cases. */
-        float M_phys[16];
-        car_model_matrix(M_phys, pose);
-        /* physInverted must come from Car[].iStunned (roll-only test, matches
-         * control.c's own upside-down detection) rather than M_phys[10]
-         * (cos(pitch)*cos(roll)): on a very steep decline pitch alone can
-         * exceed 90 deg and flip that product negative even though the car
-         * is right-side-up, which picked the wrong hitbox reference and,
-         * since the chunk's local "up" axis is nearly horizontal on such a
-         * steep slope, showed up as the shadow sliding far down-slope rather
-         * than a small height error. */
-        bool physInverted = (Car[carIdx].iStunned != 0);
-        {
-            static const float kToRad = (float)(2.0 * 3.14159265358979) / 16384.0f;
-            float CY = cosf((float)pose->yaw * kToRad), SY = sinf((float)pose->yaw * kToRad);
-            M_phys[0] =  CY; M_phys[1] = SY; M_phys[2] = 0.0f;
-            M_phys[4] = -SY; M_phys[5] = CY; M_phys[6] = 0.0f;
-            M_phys[8] = 0.0f; M_phys[9] = 0.0f; M_phys[10] = 1.0f;
-        }
-        float fHitboxTop = CarBox.hitboxAy[designIdx][4].fZ;
-        M_phys[14] -= physInverted ? fHitboxTop : fZLow;
-        float Mcar_chunk_phys[16], shadowMvp[16];
-        mat4_mul(Mcar_chunk_phys, Mc, M_phys);
-        mat4_mul(shadowMvp, vp, Mcar_chunk_phys);
+        /* Shadow: built from the physical pose (no camera lean offsets), with
+         * every corner on the ground beneath it. */
+        float corners[4][3];
+        grounded_shadow_corners(carIdx, chunk, designIdx, pose, corners);
+        float Mshadow[16], Mshadow_chunk[16], shadowMvp[16];
+        shadow_corner_matrix(Mshadow, corners);
+        mat4_mul(Mshadow_chunk, Mc, Mshadow);
+        mat4_mul(shadowMvp, vp, Mshadow_chunk);
         scene_render_gpu_queue_car_shadow_draw(scene,
             vertBuf, mesh->indexBuf, mesh->atlas,
-            mesh->bodyIndexCount, 6, shadowMvp);
+            mesh->bodyIndexCount + GRHW_SHADOW_QUAD_INDICES,
+            GRHW_SHADOW_QUAD_INDICES, shadowMvp);
 
     } else {
         /* Body: no chunk transform (Car.pos is world-space when airborne) */
@@ -832,7 +921,7 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
             mat4_mul(shadowMvp, vp, Mshadow);
             scene_render_gpu_queue_car_shadow_draw(scene,
                 vertBuf, mesh->indexBuf, mesh->atlas,
-                mesh->bodyIndexCount, 6, shadowMvp);
+                mesh->bodyIndexCount, GRHW_SHADOW_QUAD_INDICES, shadowMvp);
         }
     }
 }
