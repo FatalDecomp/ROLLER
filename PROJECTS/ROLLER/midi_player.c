@@ -216,7 +216,8 @@ static void parse_track(const uint8_t *data, int len)
 
 static SDL_Thread    *g_thread = NULL;
 static SDL_AtomicInt  g_stop;
-static SDL_AtomicInt  g_target_vol; /* 0-127, set from main thread */
+/* Master volume, 0-127, set from the main thread and kept across tracks. */
+static SDL_AtomicInt  g_target_vol = { 127 };
 
 static void send_panic(RtMidiOutPtr out)
 {
@@ -229,6 +230,46 @@ static void send_panic(RtMidiOutPtr out)
         msg[1] = 120; msg[2] =   0; rtmidi_out_send_message(out, msg, 3); /* All Sound Off (immediate) */
         msg[1] = 123; msg[2] =   0; rtmidi_out_send_message(out, msg, 3); /* All Notes Off */
     }
+}
+
+/* The master volume never replaces a channel's volume (CC7), it scales it:
+ * every channel plays at the song's own CC7 value, 100 (the General MIDI
+ * default) until the song sends one, times master / 127. */
+typedef struct {
+    int master;    /* 0-127, last applied */
+    int song[16];  /* the song's own CC7 per channel */
+} ChannelVolumes;
+
+static uint8_t scaled_channel_volume(int song_volume, int master)
+{
+    return (uint8_t)((song_volume * master + 63) / 127);
+}
+
+static void send_channel_volume(RtMidiOutPtr out, const ChannelVolumes *v, int ch)
+{
+    uint8_t cc[3] = { (uint8_t)(0xB0 | ch), 7, scaled_channel_volume(v->song[ch], v->master) };
+    rtmidi_out_send_message(out, cc, 3);
+}
+
+static void send_all_channel_volumes(RtMidiOutPtr out, const ChannelVolumes *v)
+{
+    for (int ch = 0; ch < 16; ch++)
+        send_channel_volume(out, v, ch);
+}
+
+static void reset_song_volumes(ChannelVolumes *v)
+{
+    for (int ch = 0; ch < 16; ch++)
+        v->song[ch] = 100;
+}
+
+/* Takes up a master volume change from the main thread. */
+static void apply_master_volume(RtMidiOutPtr out, ChannelVolumes *v)
+{
+    int target = SDL_GetAtomicInt(&g_target_vol);
+    if (target == v->master) return;
+    v->master = target;
+    send_all_channel_volumes(out, v);
 }
 
 static int SDLCALL playback_thread(void *userdata)
@@ -284,7 +325,10 @@ static int SDLCALL playback_thread(void *userdata)
     SDL_Log("midi_player: port opened, ppqn=%u, events=%d", g_ppqn, g_evcount);
     send_panic(out);
 
-    int cur_vol = -1; /* force initial CC7 blast */
+    ChannelVolumes vols;
+    vols.master = SDL_GetAtomicInt(&g_target_vol);
+    reset_song_volumes(&vols);
+    send_all_channel_volumes(out, &vols);
     int active[16][128];
     memset(active, 0, sizeof(active));
 
@@ -296,28 +340,22 @@ restart:;
     for (int i = 0; i < g_evcount; i++) {
         if (SDL_GetAtomicInt(&g_stop)) goto done;
 
-        /* apply volume change from main thread */
-        int tv = SDL_GetAtomicInt(&g_target_vol);
-        if (tv != cur_vol) {
-            cur_vol = tv;
-            for (int ch = 0; ch < 16; ch++) {
-                uint8_t cc[3] = { (uint8_t)(0xB0 | ch), 7, (uint8_t)cur_vol };
-                rtmidi_out_send_message(out, cc, 3);
-            }
-        }
+        apply_master_volume(out, &vols);
 
         /* advance wall clock by dtick ticks at current tempo */
         uint32_t dtick = g_evts[i].tick - prev_tick;
         wall_ns   += (uint64_t)dtick * (uint64_t)tempo_us * 1000ULL / g_ppqn;
         prev_tick  = g_evts[i].tick;
 
-        /* wait until event time; sleep in ≤20ms chunks so stop is noticed quickly */
+        /* wait until event time; sleep in ≤20ms chunks so stop and volume
+         * changes are noticed quickly */
         {
             uint64_t now = SDL_GetTicksNS();
             while (wall_ns > now) {
                 if (SDL_GetAtomicInt(&g_stop)) goto done;
                 uint64_t rem = wall_ns - now;
                 SDL_DelayNS(rem < 20000000ULL ? rem : 20000000ULL);
+                apply_master_volume(out, &vols);
                 now = SDL_GetTicksNS();
             }
         }
@@ -326,6 +364,14 @@ restart:;
 
         if (g_evts[i].sysex) {
             rtmidi_out_send_message(out, g_evts[i].sysex, g_evts[i].sysex_len);
+            /* A SysEx (a GM or GS reset, say) may set channel volumes itself. */
+            send_all_channel_volumes(out, &vols);
+        } else if (g_evts[i].msglen >= 3 && (g_evts[i].msg[0] & 0xF0) == 0xB0
+                   && g_evts[i].msg[1] == 7) {
+            /* the song's channel volume goes out scaled by the master */
+            int ch = g_evts[i].msg[0] & 0x0F;
+            vols.song[ch] = g_evts[i].msg[2] & 0x7F;
+            send_channel_volume(out, &vols, ch);
         } else if (g_evts[i].msglen > 0) {
             /* note overlap tracking */
             if (g_evts[i].msglen >= 3) {
@@ -353,6 +399,8 @@ restart:;
     if (g_loop && !SDL_GetAtomicInt(&g_stop)) {
         memset(active, 0, sizeof(active));
         send_panic(out);
+        reset_song_volumes(&vols);
+        send_all_channel_volumes(out, &vols);
         goto restart;
     }
 
@@ -370,8 +418,7 @@ done:
 
 bool midi_player_init(void)
 {
-    SDL_SetAtomicInt(&g_stop,       0);
-    SDL_SetAtomicInt(&g_target_vol, 127);
+    SDL_SetAtomicInt(&g_stop, 0);
 
     /* quick probe - create + free just to verify the API compiled in */
     RtMidiOutPtr probe = rtmidi_out_create(RTMIDI_API_UNSPECIFIED, "ROLLER-probe");
