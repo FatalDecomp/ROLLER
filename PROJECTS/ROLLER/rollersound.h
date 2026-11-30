@@ -43,5 +43,10 @@ void DIGISetPanLocation(int iHandle, int iPan);
 
 void UpdateSDLAudioEvents(SDL_Event e);
 
+/* Mute when minimized: silences the outputs without changing any volume. */
+void AudioSetOutputMuted(bool bMuted);
+bool AudioOutputMuted(void);
+void AudioApplyOutputMute(SDL_AudioStream *pStream); /* a newly opened stream */
+
 //-------------------------------------------------------------------------------------------------
 #endif

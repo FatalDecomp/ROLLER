@@ -86,6 +86,7 @@ void display_paused();
 void enable_keyboard();
 void disable_keyboard();
 void save_fatal_config();
+void save_fatal_audio_config(void);
 void load_fatal_config();
 void getconfigvalue(const char *szConfigText, const char *szVarName, int *piOutVal, int iMin, int iMax);
 void getconfigvalueuc(const char *szConfigText, const char *szVarName, uint8 *pbyOutVal, int iMin, int iMax);

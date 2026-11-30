@@ -3296,6 +3296,20 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
     return 1;
   }
 
+  if (InputStringEqualsNoCase(szName, "ShiftTextureIds")) {
+    g_bShiftTextureIds = InputStringEqualsNoCase(szValue, "On") ||
+                         InputStringEqualsNoCase(szValue, "1")  ||
+                         InputStringEqualsNoCase(szValue, "True");
+    return 1;
+  }
+
+  if (InputStringEqualsNoCase(szName, "MuteWhenMinimized")) {
+    g_bMuteWhenMinimized = InputStringEqualsNoCase(szValue, "On") ||
+                           InputStringEqualsNoCase(szValue, "1")  ||
+                           InputStringEqualsNoCase(szValue, "True");
+    return 1;
+  }
+
   if (InputStringEqualsNoCase(szName, "ShowCarOnExplosion")) {
     g_bShowCarOnExplosion = InputStringEqualsNoCase(szValue, "On") ||
                             InputStringEqualsNoCase(szValue, "1")  ||
@@ -3805,6 +3819,8 @@ void InputSaveConfig(void)
                                   g_iCRTFilterMode == 2 ? "Hyllian" : "Off");
   fprintf(fp, "SignsOnTop=%s\n",  g_bSignsOnTop  ? "On" : "Off");
   fprintf(fp, "ShiftFreeze=%s\n", g_bShiftFreezeEnabled ? "On" : "Off");
+  fprintf(fp, "ShiftTextureIds=%s\n", g_bShiftTextureIds ? "On" : "Off");
+  fprintf(fp, "MuteWhenMinimized=%s\n", g_bMuteWhenMinimized ? "On" : "Off");
 #if !defined(IS_WASM) && !defined(IS_ANDROID)
   fprintf(fp, "FullscreenOnBoot=%d\n", g_bFullscreenOnBoot ? 1 : 0);
 #endif

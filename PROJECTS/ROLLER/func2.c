@@ -19,6 +19,7 @@
 #include "graphics.h"
 #include "snapshot.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include "roller.h"
 #include <string.h>
 #include <math.h>
@@ -3831,6 +3832,94 @@ void save_fatal_config()
   }
   InputSaveConfig();
   ROLLERPersistSync();
+}
+
+//-------------------------------------------------------------------------------------------------
+
+/* Rewrites only the audio settings of an existing FATAL.INI, leaving every other
+ * line as it is. save_fatal_config() writes all settings from the current game
+ * state, which in the middle of a session (a demo race, a network game) need not
+ * be what the player chose. Without a file, the full save on exit creates it. */
+void save_fatal_audio_config(void)
+{
+  const struct {
+    const char *szName;
+    int iValue;
+  } aSettings[] = {
+    { "EngineVolume", 4 * ((EngineVolume + 1) / 4) },
+    { "SFXVolume",    4 * ((SFXVolume + 1) / 4) },
+    { "SpeechVolume", 4 * ((SpeechVolume + 1) / 4) },
+    { "MusicVolume",  4 * ((MusicVolume + 1) / 4) },
+    { "CarE",         allengines ? 1 : 0 },
+  };
+  const int iNumSettings = (int)(sizeof(aSettings) / sizeof(aSettings[0]));
+
+  FILE *fp = ROLLERfopen("FATAL.INI", "rb");
+  if (!fp)
+    return;
+  fseek(fp, 0, SEEK_END);
+  long lSize = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  if (lSize <= 0) {
+    fclose(fp);
+    return;
+  }
+
+  size_t uiSize = (size_t)lSize;
+  size_t uiCapacity = uiSize * 4 + 64; // replaced values may be longer
+  char *pOld = malloc(uiSize + 1);
+  char *pNew = malloc(uiCapacity);
+  if (!pOld || !pNew) {
+    fclose(fp);
+    free(pOld);
+    free(pNew);
+    return;
+  }
+  bool bRead = fread(pOld, 1, uiSize, fp) == uiSize;
+  fclose(fp);
+  if (bRead) {
+    decode((uint8 *)pOld, (int)uiSize, 77, 101);
+    pOld[uiSize] = '\0';
+  }
+  // A NUL inside the text would cut the file short, so leave such a file alone
+  if (!bRead || strlen(pOld) != uiSize) {
+    free(pOld);
+    free(pNew);
+    return;
+  }
+
+  size_t uiOut = 0;
+  for (const char *pLine = pOld; *pLine;) {
+    size_t uiLen = strcspn(pLine, "\r\n");
+    size_t uiEol = strspn(pLine + uiLen, "\r\n");
+    int i = 0;
+    for (; i < iNumSettings; i++) {
+      size_t uiName = strlen(aSettings[i].szName);
+      if (uiLen > uiName && strncmp(pLine, aSettings[i].szName, uiName) == 0 &&
+          pLine[uiName] == '=')
+        break;
+    }
+    if (i < iNumSettings) {
+      uiOut += (size_t)snprintf(pNew + uiOut, uiCapacity - uiOut, "%s=%d",
+                                aSettings[i].szName, aSettings[i].iValue);
+    } else {
+      memcpy(pNew + uiOut, pLine, uiLen);
+      uiOut += uiLen;
+    }
+    memcpy(pNew + uiOut, pLine + uiLen, uiEol);
+    uiOut += uiEol;
+    pLine += uiLen + uiEol;
+  }
+
+  decode((uint8 *)pNew, (int)uiOut, 77, 101);
+  fp = ROLLERfopen("FATAL.INI", "wb");
+  if (fp) {
+    fwrite(pNew, 1, uiOut, fp);
+    fclose(fp);
+    ROLLERPersistSync();
+  }
+  free(pOld);
+  free(pNew);
 }
 
 //-------------------------------------------------------------------------------------------------

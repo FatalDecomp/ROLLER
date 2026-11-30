@@ -117,6 +117,7 @@ bool MIDI_Init(const char *config_file)
   wav_spec.format = SDL_AUDIO_S16;
 
   midi_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &wav_spec, MIDI_AudioStreamCallback, NULL);
+  AudioApplyOutputMute(midi_stream);
   midi_volume = 1.0f; // Default volume
 
   return true;
@@ -146,6 +147,7 @@ void MIDIInitStream()
     wav_spec.freq = MIDI_RATE;
     wav_spec.format = SDL_AUDIO_S16;
     midi_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &wav_spec, MIDI_AudioStreamCallback, NULL);
+    AudioApplyOutputMute(midi_stream);
   }
 
   // Set Volume Stream
@@ -358,6 +360,7 @@ bool MIDI_OPL_Init(void)
   s_adl_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, MIDI_OPL_Callback, NULL);
   if (!s_adl_stream) return false;
   SDL_SetAudioStreamGain(s_adl_stream, s_fAdlVolume);
+  AudioApplyOutputMute(s_adl_stream);
   return true;
 }
 
@@ -569,6 +572,7 @@ int DIGISampleStart(tSampleData *data)
     spec.freq = 11025; // Sample rate
     spec.format = SDL_AUDIO_U8; // 8-bit unsigned audio
     digi_stream[index] = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    AudioApplyOutputMute(digi_stream[index]);
   }
 
   if (!digi_stream[index]) {
@@ -770,4 +774,39 @@ void UpdateSDLAudioEvents(SDL_Event e)
   (void)e;
 }
 
+//-------------------------------------------------------------------------------------------------
+#pragma region MUTE
+
+static bool s_bOutputMuted = false;
+
+bool AudioOutputMuted(void)
+{
+  return s_bOutputMuted;
+}
+
+// Every stream has a logical device of its own. The mute is that device's gain,
+// which SDL multiplies with the stream gain that the volume settings set.
+void AudioApplyOutputMute(SDL_AudioStream *pStream)
+{
+  if (!pStream) return;
+  SDL_AudioDeviceID uiDevice = SDL_GetAudioStreamDevice(pStream);
+  if (uiDevice)
+    SDL_SetAudioDeviceGain(uiDevice, s_bOutputMuted ? 0.0f : 1.0f);
+}
+
+void AudioSetOutputMuted(bool bMuted)
+{
+  DIGILock();
+  s_bOutputMuted = bMuted;
+  for (int i = 0; i < NUM_DIGI_STREAMS; i++)
+    AudioApplyOutputMute(digi_stream[i]);
+  DIGIUnlock();
+  AudioApplyOutputMute(midi_stream);
+  AudioApplyOutputMute(s_adl_stream);
+#ifdef _WIN32
+  midi_player_set_output_muted(bMuted); // OS MIDI has no stream
+#endif
+}
+
+#pragma endregion
 //-------------------------------------------------------------------------------------------------

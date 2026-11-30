@@ -68,6 +68,8 @@ extern int g_iCurrentSong;
 extern SDL_AtomicInt iTicksPending;
 extern bool g_bShiftFrozen;        /* true while SHIFT is held with freeze enabled — blocks all tick steps */
 extern bool g_bShiftFreezeEnabled; /* debug overlay checkbox: enable hold-SHIFT-to-freeze */
+extern bool g_bShiftTextureIds;    /* debug overlay checkbox: holding SHIFT shows the surface texture id labels */
+extern bool g_bMuteWhenMinimized;  /* debug overlay checkbox: silence all audio while the window is minimized */
 extern int  g_iFpsBackground;      /* background FPS cap: 0=off, else the target fps (15/30/60) */
 
 //-------------------------------------------------------------------------------------------------

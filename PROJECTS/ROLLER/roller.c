@@ -286,6 +286,8 @@ static uint64 s_shiftPressedMs = 0;
 static uint64 s_nextPauseFrameMs = 0;
 bool g_bShiftFrozen = false;
 bool g_bShiftFreezeEnabled = false;
+bool g_bShiftTextureIds = false;
+bool g_bMuteWhenMinimized = false;
 int  g_iFpsBackground = 0; /* 0=off, else target fps (15/30/60) */
 
 static void UpdateMouseCursorVisibility(void)
@@ -1993,6 +1995,8 @@ void UpdateDebugLoop()
 #endif
 //-------------------------------------------------------------------------------------------------
 
+static void UpdateOutputMute(bool bMuted);
+
 void UpdateSDL()
 {
 #if defined(IS_ANDROID)
@@ -2347,6 +2351,8 @@ void UpdateSDL()
    * minimized, and the user has selected a limit other than Off. */
   bool bWindowMinimized = s_pWindow &&
       (SDL_GetWindowFlags(s_pWindow) & SDL_WINDOW_MINIMIZED) != 0;
+  /* Mute when minimized: minimizing counts, losing the focus does not. */
+  UpdateOutputMute(g_bMuteWhenMinimized && bWindowMinimized);
   bool bDebugOverlayVisible = debug_overlay_visible(s_pDebugOverlay);
   bool bApplyBgCap = g_iFpsBackground > 0 &&
       (eFrontendCurrentState == eFRONTEND_STATE_PAUSE_OVERLAY ||
@@ -3204,6 +3210,7 @@ void ROLLERPlayTrack(int iTrack)
           float fGain = g_iCDVolume / 255.0f;
 
           SDL_SetAudioStreamGain(g_pCurrentStream, fGain);
+          AudioApplyOutputMute(g_pCurrentStream);
           if (SDL_PutAudioStreamData(g_pCurrentStream, g_pAudioData, g_uiAudioLen)) {
             SDL_ResumeAudioStreamDevice(g_pCurrentStream);
             SDL_Log("Started CD audio track '%s' (%u bytes)",
@@ -3255,6 +3262,9 @@ void ROLLERSetAudioVolume(int iVolume)
   g_iCDVolume = iVolume;
 
   if (g_bUsingRealCD) {
+    // A real disc has no stream to mute, so the mute goes into the drive's volume
+    if (AudioOutputMuted())
+      iVolume = 0;
 #ifdef IS_WINDOWS
     if (g_wDeviceID != 0) {
         // Method 1: Using MCI
@@ -3297,6 +3307,19 @@ void ROLLERSetAudioVolume(int iVolume)
       SDL_SetAudioStreamGain(g_pCurrentStream, fGain);
     }
   }
+}
+
+//-------------------------------------------------------------------------------------------------
+
+// Mutes or restores every audio output when the wanted state changes
+static void UpdateOutputMute(bool bMuted)
+{
+  if (bMuted == AudioOutputMuted())
+    return;
+  AudioSetOutputMuted(bMuted);
+  AudioApplyOutputMute(g_pCurrentStream); // the CD track played from a file
+  if (g_bUsingRealCD)
+    ROLLERSetAudioVolume(g_iCDVolume);
 }
 
 //-------------------------------------------------------------------------------------------------
