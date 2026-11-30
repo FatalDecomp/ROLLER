@@ -17,6 +17,7 @@ bool midi_player_load(const void *data, int len, bool loop) { abort(); }
 void midi_player_start(void) { abort(); }
 void midi_player_stop(void) { abort(); }
 void midi_player_set_volume(int volume) { abort(); }
+void midi_player_set_output_muted(bool muted) { abort(); }
 #endif
 
 #define CHECK(condition) do { if (!(condition)) { \

@@ -3,6 +3,7 @@
 
 static int s_iMIDIMasterVolume = 127;
 static int s_iDIGIMasterVolume;
+static bool s_bOutputMuted;
 
 bool MIDI_Init(const char *szConfigFile)
 {
@@ -149,4 +150,19 @@ void DIGISetPanLocation(int iHandle, int iPan)
 void UpdateSDLAudioEvents(SDL_Event Event)
 {
   (void)Event;
+}
+
+void AudioSetOutputMuted(bool bMuted)
+{
+  s_bOutputMuted = bMuted;
+}
+
+bool AudioOutputMuted(void)
+{
+  return s_bOutputMuted;
+}
+
+void AudioApplyOutputMute(SDL_AudioStream *pStream)
+{
+  (void)pStream;
 }

@@ -218,6 +218,8 @@ static SDL_Thread    *g_thread = NULL;
 static SDL_AtomicInt  g_stop;
 /* Master volume, 0-127, set from the main thread and kept across tracks. */
 static SDL_AtomicInt  g_target_vol = { 127 };
+/* Non-zero while the output is muted: the channels then play at master 0. */
+static SDL_AtomicInt  g_output_muted = { 0 };
 
 static void send_panic(RtMidiOutPtr out)
 {
@@ -263,10 +265,16 @@ static void reset_song_volumes(ChannelVolumes *v)
         v->song[ch] = 100;
 }
 
-/* Takes up a master volume change from the main thread. */
+/* The master the channels play at now: 0 while muted, else the set volume. */
+static int effective_master_volume(void)
+{
+    return SDL_GetAtomicInt(&g_output_muted) ? 0 : SDL_GetAtomicInt(&g_target_vol);
+}
+
+/* Takes up a master volume change, mute or unmute from the main thread. */
 static void apply_master_volume(RtMidiOutPtr out, ChannelVolumes *v)
 {
-    int target = SDL_GetAtomicInt(&g_target_vol);
+    int target = effective_master_volume();
     if (target == v->master) return;
     v->master = target;
     send_all_channel_volumes(out, v);
@@ -326,7 +334,7 @@ static int SDLCALL playback_thread(void *userdata)
     send_panic(out);
 
     ChannelVolumes vols;
-    vols.master = SDL_GetAtomicInt(&g_target_vol);
+    vols.master = effective_master_volume();
     reset_song_volumes(&vols);
     send_all_channel_volumes(out, &vols);
     int active[16][128];
@@ -720,4 +728,9 @@ void midi_player_set_volume(int vol_0_127)
     if (vol_0_127 < 0)   vol_0_127 = 0;
     if (vol_0_127 > 127) vol_0_127 = 127;
     SDL_SetAtomicInt(&g_target_vol, vol_0_127);
+}
+
+void midi_player_set_output_muted(bool muted)
+{
+    SDL_SetAtomicInt(&g_output_muted, muted ? 1 : 0);
 }

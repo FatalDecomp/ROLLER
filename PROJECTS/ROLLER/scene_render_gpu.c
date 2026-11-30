@@ -5773,7 +5773,8 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
     {
         const bool *_kb = SDL_GetKeyboardState(NULL);
         bool _showLabels = g_bSurfaceDebugViz
-                        || _kb[SDL_SCANCODE_LSHIFT] || _kb[SDL_SCANCODE_RSHIFT];
+                        || (g_bShiftTextureIds
+                            && (_kb[SDL_SCANCODE_LSHIFT] || _kb[SDL_SCANCODE_RSHIFT]));
         if ((_showLabels && !isCloud) || s_clickWasPending) {
             bool bIsPair = !isFlatColor && isWall && slot
                          && slot->pairTextures[surfIdx];
