@@ -290,7 +290,6 @@ void MIDI_OS_InitSong(const tInitSong *data)
 {
 #ifdef _WIN32
   midi_player_load(data->pData, data->iLength, true);
-  midi_player_set_volume(MIDIGetMasterVolume());
 #else
   (void)data;
 #endif
@@ -330,6 +329,7 @@ void MIDI_OS_SetMasterVolume(int8 volume)
 
 static struct ADL_MIDIPlayer *s_adl       = NULL;
 static SDL_AudioStream      *s_adl_stream = NULL;
+static float                 s_fAdlVolume = 1.0f; /* also set before the stream exists */
 
 static void MIDI_OPL_Callback(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount)
 {
@@ -356,7 +356,9 @@ bool MIDI_OPL_Init(void)
 
   SDL_AudioSpec spec = { .channels = 2, .freq = MIDI_OPL_RATE, .format = SDL_AUDIO_S16 };
   s_adl_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, MIDI_OPL_Callback, NULL);
-  return s_adl_stream != NULL;
+  if (!s_adl_stream) return false;
+  SDL_SetAudioStreamGain(s_adl_stream, s_fAdlVolume);
+  return true;
 }
 
 void MIDI_OPL_Shutdown(void)
@@ -401,8 +403,9 @@ void MIDI_OPL_StopSong(void)
 void MIDI_OPL_SetMasterVolume(int8 volume)
 {
   if (volume < 0) volume = 0;
+  s_fAdlVolume = (float)volume / 127.0f;
   if (s_adl_stream)
-    SDL_SetAudioStreamGain(s_adl_stream, (float)volume / 127.0f);
+    SDL_SetAudioStreamGain(s_adl_stream, s_fAdlVolume);
 }
 
 #pragma endregion

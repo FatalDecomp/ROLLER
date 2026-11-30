@@ -197,10 +197,9 @@ void MusicSetMasterVolume(int iVolume)
 {
   if (MusicCard)
     MIDISetMasterVolume((int8)iVolume);
-  if (MusicOS)
-    MIDI_OS_SetMasterVolume((int8)iVolume);
-  if (MusicOPL)
-    MIDI_OPL_SetMasterVolume((int8)iVolume);
+  // Both keep the value, so a backend switched to later starts at it
+  MIDI_OS_SetMasterVolume((int8)iVolume);
+  MIDI_OPL_SetMasterVolume((int8)iVolume);
   if (MusicCD)
     SetAudioVolume(iVolume);
 }
