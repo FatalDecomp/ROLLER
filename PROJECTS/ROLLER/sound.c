@@ -5,6 +5,7 @@
 #if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
 #include "net_frontend_lobby.h"
 #endif
+#include "force_feedback.h"
 #include "frontend.h"
 #include "moving.h"
 #include "cdx.h"
@@ -2697,6 +2698,7 @@ void sfxpend(int iSampleIdx, int iDriverIdx, int iVolume)
   //int iPendingOffset; // eax
   //int iNewPendingCount; // ecx
 
+  ForceFeedbackCarSound(iSampleIdx, iDriverIdx, iVolume); // added by ROLLER: queues rumble only, before the clamp
   iClampedVolume = iVolume;                     // Clamp volume to maximum allowed value (32767)
   if (iVolume > 0x7FFF)
     iClampedVolume = 0x7FFF;

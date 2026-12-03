@@ -3,6 +3,7 @@
 #include "crt_filter.h"
 #include "rollersound.h"
 #include "rollerinput.h"
+#include "force_feedback.h"
 #include "3d.h"
 #include "car.h"
 #include "sound.h"
@@ -1798,6 +1799,7 @@ void ShutdownSDL()
     MIDI_OS_Shutdown();
     MIDI_OPL_Shutdown();
 
+    ForceFeedbackShutdown();
     InputShutdown();
 
 #if defined(IS_WASM)
@@ -2238,6 +2240,7 @@ void UpdateSDL()
 
   }
   InputUpdate();
+  ForceFeedbackUpdate(s_pWindow);
   noclip_camera_update();
   InputUpdateMenuControls();
   UpdateMouseCursorVisibility();
