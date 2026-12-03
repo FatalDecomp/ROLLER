@@ -119,6 +119,7 @@ static tInputMenuKeyState s_menuAnyButtonState;
 static tInputMenuKeyState s_menuQuitYesState;
 static tInputMenuKeyState s_menuQuitCancelState;
 static bool s_bMenuWaitForRelease = false;
+static bool s_bMenuBlockHeldNext = false;  // the next menu update blocks every held menu input
 static bool s_bDeviceRefreshPending = false;
 static uint64 s_ullDeviceRefreshMs = 0;
 #if defined(IS_WASM)
@@ -1289,6 +1290,8 @@ void InputRefreshDevices(void)
   InputMenuRememberAxisRests();
   InputMenuRememberButtonStates();
   InputMenuResetKeyStates();
+  // Inputs held on a newly opened device do not act in a menu until released.
+  s_bMenuBlockHeldNext = true;
 #if defined(_WIN32)
   s_bRefreshingDevices = false;
 #endif
@@ -1699,9 +1702,36 @@ static void InputMenuApplyAxis(int iValue, int iRestValue, int iVertical, int *p
 
 //-------------------------------------------------------------------------------------------------
 
+// The state the menus see of one held-level menu input (accept, back, a d-pad direction, a hat):
+// an input held while iBlockHeld is set (menu input off, or a device just opened) is blocked, and
+// stays blocked until it is released. So a switch or button that was already held when a menu
+// opens does not act in it, while a press made during the menu does.
+static int InputMenuUnblockedInput(int iDown, uint32 *puiBlocked, uint32 uiBit, int iBlockHeld)
+{
+  if (!iDown) {
+    *puiBlocked &= ~uiBit;
+    return 0;
+  }
+  if (iBlockHeld)
+    *puiBlocked |= uiBit;
+  return (*puiBlocked & uiBit) ? 0 : 1;
+}
+
+//-------------------------------------------------------------------------------------------------
+
+// A gamepad button as the menus see it (after InputMenuUnblockedInput ran for it this frame).
+static int InputMenuGamepadButtonUnblocked(tInputDevice *pDevice, SDL_GamepadButton eButton)
+{
+  return InputMenuGamepadButtonDown(pDevice, eButton) &&
+         (pDevice->uiMenuBlockedGamepadButtons & (1u << eButton)) == 0;
+}
+
+//-------------------------------------------------------------------------------------------------
+
 static void InputMenuCollectDeviceState(
     tInputDevice *pDevice,
     int iDeviceIdx,
+    int iBlockHeld,
     int iExcludeDeviceRef,
     int iExcludeAxisIndex,
     int *piLeft,
@@ -1733,7 +1763,8 @@ static void InputMenuCollectDeviceState(
       int iPressed = iDown && !pDevice->byMenuPrevGamepadButtons[iButton];
       pDevice->byMenuPrevGamepadButtons[iButton] = (uint8)iDown;
 
-      if (iDown) {
+      // Start and Back (pause) read the raw state below, so a pad can always open the pause menu.
+      if (InputMenuUnblockedInput(iDown, &pDevice->uiMenuBlockedGamepadButtons, 1u << iButton, iBlockHeld)) {
         if (InputMenuGamepadButtonIsAccept((SDL_GamepadButton)iButton))
           *piAccept = 1;
         if (InputMenuGamepadButtonIsBack((SDL_GamepadButton)iButton))
@@ -1751,13 +1782,13 @@ static void InputMenuCollectDeviceState(
       }
     }
 
-    if (InputMenuGamepadButtonDown(pDevice, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
+    if (InputMenuGamepadButtonUnblocked(pDevice, SDL_GAMEPAD_BUTTON_DPAD_LEFT))
       *piLeft = 1;
-    if (InputMenuGamepadButtonDown(pDevice, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
+    if (InputMenuGamepadButtonUnblocked(pDevice, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))
       *piRight = 1;
-    if (InputMenuGamepadButtonDown(pDevice, SDL_GAMEPAD_BUTTON_DPAD_UP))
+    if (InputMenuGamepadButtonUnblocked(pDevice, SDL_GAMEPAD_BUTTON_DPAD_UP))
       *piUp = 1;
-    if (InputMenuGamepadButtonDown(pDevice, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
+    if (InputMenuGamepadButtonUnblocked(pDevice, SDL_GAMEPAD_BUTTON_DPAD_DOWN))
       *piDown = 1;
 
     if (InputMenuGamepadButtonDown(pDevice, SDL_GAMEPAD_BUTTON_START) ||
@@ -1765,9 +1796,11 @@ static void InputMenuCollectDeviceState(
       *piPause = 1;
   } else {
     // Raw axes on wheels and joysticks often include pedals or throttles, so only hats steer menus here.
-    if (pDevice->iNumButtons > 0 && pDevice->pbyButtons[0])
+    if (pDevice->iNumButtons > 0 &&
+        InputMenuUnblockedInput(pDevice->pbyButtons[0] != 0, &pDevice->uiMenuBlockedButtons, 1u, iBlockHeld))
       *piAccept = 1;
-    if (pDevice->iNumButtons > 1 && pDevice->pbyButtons[1])
+    if (pDevice->iNumButtons > 1 &&
+        InputMenuUnblockedInput(pDevice->pbyButtons[1] != 0, &pDevice->uiMenuBlockedButtons, 2u, iBlockHeld))
       *piBack = 1;
     for (int i = 0; i < pDevice->iNumButtons; ++i) {
       int iDown = pDevice->pbyButtons[i] != 0;
@@ -1787,6 +1820,9 @@ static void InputMenuCollectDeviceState(
 
   for (int i = 0; i < pDevice->iNumHats; ++i) {
     uint8 byHat = pDevice->pbyHats[i];
+    // A hat is blocked as a whole until it is centred again (hats past the 32nd are not blocked).
+    if (i < 32 && !InputMenuUnblockedInput(byHat != SDL_HAT_CENTERED, &pDevice->uiMenuBlockedHats, 1u << i, iBlockHeld))
+      byHat = SDL_HAT_CENTERED;
     if (byHat & SDL_HAT_LEFT)
       *piLeft = 1;
     if (byHat & SDL_HAT_RIGHT)
@@ -1821,6 +1857,7 @@ void InputUpdateMenuControls(void)
   int iAnyButtonContext;
   int iQuitConfirm;
   int iAnyMenuInput;
+  int iBlockHeld;
   uint64 ullNowMs;
 
   if (!s_bInitialized)
@@ -1841,10 +1878,19 @@ void InputUpdateMenuControls(void)
   iAnyButtonContext = InputMenuAnyButtonContext();
   iQuitConfirm = trying_to_exit || frontend_main_menu_quit_confirm_active();
 
+  // While the held-level menu inputs (accept, back, directions) are switched off below, or right
+  // after the devices were opened, whatever is held gets blocked until it is released; so a held
+  // button, toggle switch or hat cannot act the moment a menu opens. Presses (the edges for "any
+  // button", the cup switch and the quit prompt) already need a release first.
+  iBlockHeld = s_bMenuBlockHeldNext || !iMenuActive || iCaptureActive || s_bMenuWaitForRelease ||
+               iAnyButtonContext || iQuitConfirm;
+  s_bMenuBlockHeldNext = false;
+
   for (int iDevice = 0; iDevice < s_iNumDevices; ++iDevice)
     InputMenuCollectDeviceState(
         &s_pDevices[iDevice],
         iDevice,
+        iBlockHeld,
         iExcludeDeviceRef,
         iExcludeAxisIndex,
         &iLeft,
