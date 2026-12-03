@@ -4082,6 +4082,17 @@ const tInputDevice *InputGetDevice(int iDeviceRef)
 
 //-------------------------------------------------------------------------------------------------
 
+bool InputSDLControllersEnabled(void)
+{
+#if defined(_WIN32)
+  return InputUsingSDLDirectInput() != 0;
+#else
+  return true;
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
+
 const tInputDevice *InputGetActionDevice(int iAction)
 {
   tInputBinding *pBinding;

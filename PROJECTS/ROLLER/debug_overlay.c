@@ -1326,6 +1326,37 @@ static void DrawForceFeedbackFolder(DebugOverlay *pOverlay) {
   s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Rumble", &g_iForceFeedbackRumble);
   DisableRowsEnd(pCtx, bUnavailable);
 
+#if defined(FF_WHEEL_SUPPORTED)
+  {
+    /* Wheels and force feedback joysticks: greyed without such a device bound to
+     * steering; the levels also while the option is off. Rumble 0 stops the wheel
+     * too. */
+    const bool bNoWheel = bUnavailable || !ForceFeedbackWheelBound();
+    const bool bWheelRowsGreyed = bNoWheel || !g_bForceFeedbackWheel;
+    int bWheel = (int)g_bForceFeedbackWheel;
+    int bInvert = (int)g_bForceFeedbackWheelInvert;
+
+    DisableRowsBegin(pCtx, bNoWheel);
+    nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+    if (nk_checkbox_label(pCtx, "Wheel force feedback", &bWheel) && !bNoWheel) {
+      g_bForceFeedbackWheel = (bool)bWheel;
+      InputSaveConfig();
+    }
+    DisableRowsEnd(pCtx, bNoWheel);
+
+    DisableRowsBegin(pCtx, bWheelRowsGreyed);
+    s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Wheel strength", &g_iForceFeedbackWheelStrength);
+    s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Cornering", &g_iForceFeedbackWheelCornering);
+    s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Damping", &g_iForceFeedbackWheelDamping);
+    nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+    if (nk_checkbox_label(pCtx, "Invert direction", &bInvert) && !bWheelRowsGreyed) {
+      g_bForceFeedbackWheelInvert = (bool)bInvert;
+      InputSaveConfig();
+    }
+    DisableRowsEnd(pCtx, bWheelRowsGreyed);
+  }
+#endif
+
   if (nk_tree_state_push(pCtx, NK_TREE_NODE, "Effect Levels",
                          &pOverlay->eForceFeedbackLevelsFolder)) {
     const bool bLevelsGreyed = bUnavailable || g_iForceFeedbackRumble <= 0;
@@ -1339,11 +1370,15 @@ static void DrawForceFeedbackFolder(DebugOverlay *pOverlay) {
 
   ForceFeedbackGetReadout(szText, (int)sizeof(szText));
   const bool bNoTest = bUnavailable || g_iForceFeedbackRumble <= 0 ||
-                       ForceFeedbackRumbleDeviceCount() <= 0;
-  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
+                       (ForceFeedbackRumbleDeviceCount() <= 0 &&
+                        !(g_bForceFeedbackWheel && ForceFeedbackWheelBound()));
+  /* The readout gets a row of its own: the wheel's live values are long. */
   DisableRowsBegin(pCtx, bOff);
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
   nk_label(pCtx, szText, NK_TEXT_LEFT);
   DisableRowsEnd(pCtx, bOff);
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
+  nk_spacing(pCtx, 1);
   DisableRowsBegin(pCtx, bNoTest);
   if (nk_button_label(pCtx, "TEST") && !bNoTest)
     ForceFeedbackTest();
