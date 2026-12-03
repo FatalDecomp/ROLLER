@@ -15,6 +15,7 @@
 #include "frontend.h"
 #include "roller.h"
 #include "rollerinput.h"
+#include "force_feedback.h"
 #include "menu_render.h"
 #include "game_render_hw.h"
 #include "3d.h"
@@ -92,6 +93,7 @@ typedef enum {
 #if defined(CONTROLS_FOLDER_TITLE)
   GENERAL_FOLDER_CONTROLS,
 #endif
+  GENERAL_FOLDER_FORCE_FEEDBACK,
   GENERAL_FOLDER_GAME,
   GENERAL_FOLDER_COUNT
 } eGeneralFolder;
@@ -127,6 +129,7 @@ struct DebugOverlay {
   // Open or closed state of each folder, kept until quit
   enum nk_collapse_states aeGraphicsFolder[GFX_FOLDER_COUNT];
   enum nk_collapse_states aeGeneralFolder[GENERAL_FOLDER_COUNT];
+  enum nk_collapse_states eForceFeedbackLevelsFolder;
 
   bool                   bInputBegun;
   bool                   bTouchActive;
@@ -1051,7 +1054,6 @@ static void DrawDrawDistanceRow(struct nk_context *pCtx) {
   }
 }
 
-#if !defined(IS_WASM)
 // ---------------------------------------------------------------------------
 // Greyed rows
 // ---------------------------------------------------------------------------
@@ -1068,7 +1070,6 @@ static void DisableRowsBegin(struct nk_context *pCtx, bool bDisabled) {
 static void DisableRowsEnd(struct nk_context *pCtx, bool bDisabled) {
   if (bDisabled) nk_widget_disable_end(pCtx);
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // General panel
@@ -1280,6 +1281,115 @@ static void DrawControlsFolder(DebugOverlay *pOverlay) {
 }
 #endif
 
+/* A level 0 (OFF) to 10 as a slider. Returns true if it moved. */
+static bool DrawForceFeedbackLevelRow(struct nk_context *pCtx, const char *pszName, int *piLevel) {
+  char buf[40];
+  if (*piLevel <= 0)
+    snprintf(buf, sizeof(buf), "%s OFF", pszName);
+  else
+    snprintf(buf, sizeof(buf), "%s %d", pszName, *piLevel);
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
+  nk_label(pCtx, buf, NK_TEXT_LEFT);
+  int iNewLevel = nk_slide_int(pCtx, 0, *piLevel, FF_LEVEL_MAX, 1);
+  if (iNewLevel == *piLevel) return false;
+  *piLevel = iNewLevel;
+  return true;
+}
+
+/* Controller rumble (force_feedback.c). "Enable Force Feedback" turns all of it
+ * off and greys every row below it; the rows are also greyed under the Windows
+ * WinMM input backend, which opens no SDL controller. Checkboxes are saved to
+ * ROLLER.INI at once, sliders as soon as the mouse is up, not on every step of a
+ * drag. */
+static void DrawForceFeedbackFolder(DebugOverlay *pOverlay) {
+  struct nk_context *pCtx = &pOverlay->nk;
+  static bool s_bForceFeedbackUnsaved;
+  char szText[96];
+  int bEnabled = (int)g_bForceFeedbackEnabled;
+
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+  if (nk_checkbox_label(pCtx, "Enable Force Feedback", &bEnabled)) {
+    g_bForceFeedbackEnabled = (bool)bEnabled;
+    InputSaveConfig();
+  }
+
+  const bool bOff = !g_bForceFeedbackEnabled;
+  const bool bUnavailable = bOff || ForceFeedbackUnavailable();
+
+  ForceFeedbackGetStatus(szText, (int)sizeof(szText));
+  DisableRowsBegin(pCtx, bOff);
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+  nk_label(pCtx, szText, NK_TEXT_LEFT);
+  DisableRowsEnd(pCtx, bOff);
+
+  DisableRowsBegin(pCtx, bUnavailable);
+  s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Rumble", &g_iForceFeedbackRumble);
+  DisableRowsEnd(pCtx, bUnavailable);
+
+#if defined(FF_WHEEL_SUPPORTED)
+  {
+    /* Wheels and force feedback joysticks: greyed without such a device bound to
+     * steering; the levels also while the option is off. Rumble 0 stops the wheel
+     * too. */
+    const bool bNoWheel = bUnavailable || !ForceFeedbackWheelBound();
+    const bool bWheelRowsGreyed = bNoWheel || !g_bForceFeedbackWheel;
+    int bWheel = (int)g_bForceFeedbackWheel;
+    int bInvert = (int)g_bForceFeedbackWheelInvert;
+
+    DisableRowsBegin(pCtx, bNoWheel);
+    nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+    if (nk_checkbox_label(pCtx, "Wheel force feedback", &bWheel) && !bNoWheel) {
+      g_bForceFeedbackWheel = (bool)bWheel;
+      InputSaveConfig();
+    }
+    DisableRowsEnd(pCtx, bNoWheel);
+
+    DisableRowsBegin(pCtx, bWheelRowsGreyed);
+    s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Wheel strength", &g_iForceFeedbackWheelStrength);
+    s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Cornering", &g_iForceFeedbackWheelCornering);
+    s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, "Damping", &g_iForceFeedbackWheelDamping);
+    nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+    if (nk_checkbox_label(pCtx, "Invert direction", &bInvert) && !bWheelRowsGreyed) {
+      g_bForceFeedbackWheelInvert = (bool)bInvert;
+      InputSaveConfig();
+    }
+    DisableRowsEnd(pCtx, bWheelRowsGreyed);
+  }
+#endif
+
+  if (nk_tree_state_push(pCtx, NK_TREE_NODE, "Effect Levels",
+                         &pOverlay->eForceFeedbackLevelsFolder)) {
+    const bool bLevelsGreyed = bUnavailable || g_iForceFeedbackRumble <= 0;
+    DisableRowsBegin(pCtx, bLevelsGreyed);
+    for (int i = 0; i < FF_EFFECT_COUNT; i++)
+      s_bForceFeedbackUnsaved |= DrawForceFeedbackLevelRow(pCtx, ForceFeedbackEffectLabel(i),
+                                                           &g_aiForceFeedbackEffectLevel[i]);
+    DisableRowsEnd(pCtx, bLevelsGreyed);
+    nk_tree_pop(pCtx);
+  }
+
+  ForceFeedbackGetReadout(szText, (int)sizeof(szText));
+  const bool bNoTest = bUnavailable || g_iForceFeedbackRumble <= 0 ||
+                       (ForceFeedbackRumbleDeviceCount() <= 0 &&
+                        !(g_bForceFeedbackWheel && ForceFeedbackWheelBound()));
+  /* The readout gets a row of its own: the wheel's live values are long. */
+  DisableRowsBegin(pCtx, bOff);
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+  nk_label(pCtx, szText, NK_TEXT_LEFT);
+  DisableRowsEnd(pCtx, bOff);
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
+  nk_spacing(pCtx, 1);
+  DisableRowsBegin(pCtx, bNoTest);
+  if (nk_button_label(pCtx, "TEST") && !bNoTest)
+    ForceFeedbackTest();
+  DisableRowsEnd(pCtx, bNoTest);
+
+  if (s_bForceFeedbackUnsaved && !nk_input_is_mouse_down(&pCtx->input, NK_BUTTON_LEFT)) {
+    InputSaveConfig();
+    s_bForceFeedbackUnsaved = false;
+  }
+}
+
 static void DrawGameFolder(DebugOverlay *pOverlay) {
   struct nk_context *pCtx = &pOverlay->nk;
 
@@ -1361,6 +1471,7 @@ static void DrawGeneralRows(DebugOverlay *pOverlay) {
 #if defined(CONTROLS_FOLDER_TITLE)
     [GENERAL_FOLDER_CONTROLS] = { CONTROLS_FOLDER_TITLE,  DrawControlsFolder },
 #endif
+    [GENERAL_FOLDER_FORCE_FEEDBACK] = { "FORCE FEEDBACK", DrawForceFeedbackFolder },
     [GENERAL_FOLDER_GAME]    = { "GAME",                  DrawGameFolder },
   };
   struct nk_context *pCtx = &pOverlay->nk;

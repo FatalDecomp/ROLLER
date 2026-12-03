@@ -1,4 +1,5 @@
 #include "rollerinput.h"
+#include "force_feedback.h"
 #include "net_types.h"
 #if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
 #include "net_frontend_lobby.h"
@@ -684,6 +685,7 @@ static void InputCloseDevice(tInputDevice *pDevice)
 
 static void InputCloseAllDevices(void)
 {
+  ForceFeedbackInputDevicesClosing();
   for (int i = 0; i < s_iNumDevices; ++i)
     InputCloseDevice(&s_pDevices[i]);
 
@@ -3182,6 +3184,9 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
 {
   bool bValue;
 
+  if (ForceFeedbackParseSetting(szName, szValue))
+    return 1;
+
   if (InputStringEqualsNoCase(szName, "MusicSource") ||
       InputStringEqualsNoCase(szName, "DebugMusicSource")) {
     if (!ROLLERAudioMusicAvailable()) {
@@ -3867,6 +3872,7 @@ void InputSaveConfig(void)
   fprintf(fp, "ShiftFreeze=%s\n", g_bShiftFreezeEnabled ? "On" : "Off");
   fprintf(fp, "ShiftTextureIds=%s\n", g_bShiftTextureIds ? "On" : "Off");
   fprintf(fp, "MuteWhenMinimized=%s\n", g_bMuteWhenMinimized ? "On" : "Off");
+  ForceFeedbackWriteConfig(fp);
 #if !defined(IS_WASM) && !defined(IS_ANDROID)
   fprintf(fp, "FullscreenOnBoot=%d\n", g_bFullscreenOnBoot ? 1 : 0);
 #endif
@@ -4118,4 +4124,31 @@ const tInputDevice *InputGetDevice(int iDeviceRef)
     return NULL;
 
   return &s_pDevices[iDeviceRef];
+}
+
+//-------------------------------------------------------------------------------------------------
+
+bool InputSDLControllersEnabled(void)
+{
+#if defined(_WIN32)
+  return InputUsingSDLDirectInput() != 0;
+#else
+  return true;
+#endif
+}
+
+//-------------------------------------------------------------------------------------------------
+
+const tInputDevice *InputGetActionDevice(int iAction)
+{
+  tInputBinding *pBinding;
+
+  if (iAction < 0 || iAction >= INPUT_NUM_ACTIONS)
+    return NULL;
+
+  pBinding = &g_inputBindings[iAction];
+  if (pBinding->eType == INPUT_BINDING_NONE || pBinding->eType == INPUT_BINDING_KEYBOARD)
+    return NULL;
+
+  return InputGetBindingDevice(pBinding);
 }

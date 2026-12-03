@@ -143,6 +143,8 @@ int InputCapturePoll(int iAction, tInputBinding *pBindingOut);
 void InputGetBindingPreview(const tInputBinding *pBinding, tInputBindingPreview *pPreview);
 int InputGetDeviceCount(void);
 const tInputDevice *InputGetDevice(int iDeviceRef);
+const tInputDevice *InputGetActionDevice(int iAction);
+bool InputSDLControllersEnabled(void);
 
 //-------------------------------------------------------------------------------------------------
 #endif
