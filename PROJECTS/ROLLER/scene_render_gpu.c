@@ -6011,18 +6011,17 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
      * removal above (thin single-face quads render fine from both sides) -- unless
      * a real single-sided sign-wall is ever found to depend on the plain-color
      * fallback, which hasn't been confirmed to exist in this codebase. */
-    bool wallFrontFacing = true;
 
     if (slot) {
         int bankOwner = scene_gpu_texture_bank_sort_owner(slot, (int)texture);
         /* Wall surfaces use the pair texture (tile N + tile N+1 side by side).
          * Fall back to the single tile if no pair was created (last-column tile). */
-        if (isWall && wallFrontFacing && surfIdx >= 0 && surfIdx < slot->numTiles
+        if (isWall && surfIdx >= 0 && surfIdx < slot->numTiles
                    && slot->pairTextures[surfIdx]) {
             gpuTex = slot->pairTextures[surfIdx];
             gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_PAIR, bankOwner, surfIdx);
         } else {
-            if (isWall && wallFrontFacing && surfIdx >= 0 && surfIdx < slot->numTiles
+            if (isWall && surfIdx >= 0 && surfIdx < slot->numTiles
                        && !slot->pairTextures[surfIdx]) {
                 /* PAIR-MISS: fires when a wall surface expects a pair texture but the
                  * atlas had no adjacent tile to pair with for this surfIdx.  Useful for
