@@ -2,7 +2,7 @@
  * the one-quad particle depth (set, then consumed by the next quad), the
  * pause-menu darken quad and the texParticle snapshot taken before a
  * secondary view queues its scene. The ranges are drawn by the passes in
- * scene_render_gpu.c. */
+ * scene_render_gpu_passes.c. */
 
 #include "scene_render_gpu_internal.h"
 #include <SDL3/SDL.h>

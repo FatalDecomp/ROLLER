@@ -14,19 +14,17 @@ extern int backwards;          /* drawtrk3.c: -1 = camera looks backward along t
 
 /* --------------------------------------------------------------------------
  * Per-case UV computation, one function per branch of
- * scene_render_gpu_quad_world_legacy's UV dispatch. Each function is a
- * verbatim move of that branch's original code -- same statements, same
- * order, no logic changes -- extracted purely for readability. See that
- * function's dispatcher for which case calls which.
+ * scene_render_gpu_quad_world_legacy's UV dispatch. See that function's
+ * dispatcher for which case calls which.
  * -------------------------------------------------------------------------- */
 
 /* Returns true when the quad is drawn as triangles (0,1,2) and (0,2,3), false
  * for (1,2,3) and (1,3,0). Only a floor-like CONCAVE quad can return false
  * (see the diagonal test below). */
-bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
-                               int surfaceFlags, SceneTextureHandle texture, int surfIdx,
-                               bool isBuilding, bool flipH, float uMaxN, float vMaxN,
-                               float cu[4], float cv[4], SceneGPUUVDiag *diag)
+bool scene_gpu_compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                                 int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                                 bool isBuilding, bool flipH, float uMaxN, float vMaxN,
+                                 float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     bool splitAValid = true;
     /* Both wall families use the same Standard winding: v0=TL, v1=TR, v2=BR, v3=BL.
@@ -76,23 +74,21 @@ bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
     bool effectiveFlipV = flipV || ((surfaceFlags & SURFACE_FLAG_FLIP_BACKFACE) != 0
                                    && (surfaceFlags & SURFACE_FLAG_CONCAVE) == 0);
     bool col01Left = (sX[0]+sX[1]) < (sX[2]+sX[3]);
-    /* For non-FLIP_BACKFACE quads, U used to be 100% static (effectiveFlipH alone).
-     * A screen-space signed-area/winding test (mirroring polyt()'s own winding calc)
-     * fixed one reported case driving forward but was fragile turning around -- the
-     * same quad's computed area collapsed to ~0 instead of flipping sign, meaning the
-     * test carries no reliable signal from that angle. Same camera-orientation
-     * fragility class as everywhere else in this file; fixed the same way -- compare
-     * pure world-space coordinates between the two vertex columns ({v0,v3} vs
-     * {v1,v2}) instead, with no camera involvement at all, matching the principle
-     * behind pair03Left ("the camera can look from either end of the polygon... the
-     * world tile assignment must remain stable").
+    /* U winding test: compares pure world-space coordinates between the two
+     * vertex columns ({v0,v3} vs {v1,v2}), with no camera involvement at all,
+     * matching the principle behind pair03Left ("the camera can look from either
+     * end of the polygon... the world tile assignment must remain stable"). A
+     * screen-space signed-area/winding test (mirroring polyt()'s own winding calc)
+     * is not reliable here: seen from some directions the same quad's computed
+     * area collapses to ~0 instead of flipping sign, so the test carries no
+     * signal from that angle.
      *
      * Gated to non-FLIP_BACKFACE (keeps this scoped away from the BF sign-wall logic),
      * isFloorLike (some twisted/rotated CONCAVE quads have a face normal that reads
      * "floor-like" (nrmZ-dominant) despite looking like a wall), AND CONCAVE (see the
      * gate comment right below for why plain non-CONCAVE floor quads, e.g. roads,
-     * must NOT go through this at all). Quads failing any of the three keep the
-     * original static effectiveFlipH-only U assignment. */
+     * must NOT go through this at all). Quads failing any of the three use the
+     * static effectiveFlipH-only U assignment. */
     float uex1x = verts[1].x-verts[0].x, uex1y = verts[1].y-verts[0].y, uex1z = verts[1].z-verts[0].z;
     float uex2x = verts[3].x-verts[0].x, uex2y = verts[3].y-verts[0].y, uex2z = verts[3].z-verts[0].z;
     float unrmX = uex1y*uex2z - uex1z*uex2y;
@@ -133,11 +129,10 @@ bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
          * assignment. flipH only affects U (startsx) in SW, never startsy. */
         if ((surfaceFlags & SURFACE_FLAG_CONCAVE) != 0) {
             /* Vertex winding (vnrmY sign) genuinely differs between two physical
-             * placements of the same tile (idx=8), but swapping vL/vR based on its sign
-             * was tried and did NOT fix a confirmed-wrong instance -- the winding
-             * difference is real but not the cause of that bug (a separate
-             * texture-selection issue, since fixed -- see wallFrontFacing in the main
-             * function). Kept as a diagnostic only. */
+             * placements of the same tile, but swapping vL/vR based on its sign
+             * does not fix a confirmed-wrong instance (that one was a texture
+             * selection problem, not a V problem). Recorded for the pick log
+             * only; vSwap is always false. */
             if (diag) {
                 float vex1x = verts[1].x-verts[0].x, vex1z = verts[1].z-verts[0].z;
                 float vex2x = verts[3].x-verts[0].x, vex2z = verts[3].z-verts[0].z;
@@ -154,8 +149,9 @@ bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
          * position), so this is correct by SW-parity regardless of the
          * quad's actual world-space shape or which side the camera is on.
          *
-         * A "nearer edge wins" camera-relative test (the kind compute_uv_pair_z
-         * uses for its FLIP_BACKFACE branch) would be wrong here: these quads
+         * A "nearer edge wins" camera-relative test (the kind
+         * scene_gpu_compute_uv_pair_z uses for its FLIP_BACKFACE branch)
+         * would be wrong here: these quads
          * don't have two coincident FV/non-FV surfaces offset by wall
          * thickness, so there's no "nearer edge" that maps to a stable
          * top/bottom the way it does there -- it would just make the V
@@ -221,19 +217,19 @@ bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
         diag->cv3 = cv[3];
     }
     scene_gpu_debug_surface_uv_log(diag, "PAIR-X", texture, surfIdx, surfaceFlags,
-                   flipV, effectiveFlipV, effectiveFlipH,
-                   col01Left, false,
-                   cu[0], cv[0], cv[2], 0.0f,
-                         verts[0].x, verts[0].y, verts[0].z,
-                         verts[2].x, verts[2].y, verts[2].z,
-                         sY[0], sY[1], sY[2], sY[3]);
+                                   flipV, effectiveFlipV, effectiveFlipH,
+                                   col01Left, false,
+                                   cu[0], cv[0], cv[2], 0.0f,
+                                   verts[0].x, verts[0].y, verts[0].z,
+                                   verts[2].x, verts[2].y, verts[2].z,
+                                   sY[0], sY[1], sY[2], sY[3]);
     return splitAValid;
 }
 
-void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
-                               int surfaceFlags, SceneTextureHandle texture, int surfIdx,
-                               bool isBuilding, bool flipH, float uMaxN, float vMaxN,
-                               float cu[4], float cv[4], SceneGPUUVDiag *diag)
+void scene_gpu_compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                                 int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                                 bool isBuilding, bool flipH, float uMaxN, float vMaxN,
+                                 float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     const float (*M)[3] = r->proj.view;
     float vX[4], vY[4], vZ[4];
@@ -271,10 +267,10 @@ void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
     bool effectiveFlipV = flipV || ((surfaceFlags & SURFACE_FLAG_FLIP_BACKFACE) != 0
                                    && (surfaceFlags & SURFACE_FLAG_CONCAVE) == 0);
     bool pair03Left = (verts[0].x + verts[3].x) < (verts[1].x + verts[2].x);
-    /* Diagnostic only (not yet used to change behavior): same face-normal
-     * floor/wall classification already proven in GEN-BFHF (isFloorLike), to check
-     * whether idx=14's row01IsBottom failures correlate with geometrically flat
-     * (floor/ceiling-like) instances of this tile rather than true sloped walls. */
+    /* Diagnostic only (nothing drawn reads it): the face-normal floor/wall
+     * classification (isFloorLike, as in scene_gpu_compute_uv_pair_x), recorded
+     * for the pick log to tell geometrically flat (floor/ceiling-like) instances
+     * of a tile from true sloped walls when row01IsBottom looks wrong. */
     if (diag) {
         float dex1x = verts[1].x - verts[0].x, dex1y = verts[1].y - verts[0].y, dex1z = verts[1].z - verts[0].z;
         float dex2x = verts[3].x - verts[0].x, dex2y = verts[3].y - verts[0].y, dex2z = verts[3].z - verts[0].z;
@@ -283,14 +279,13 @@ void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
         float dnrmZ = dex1x*dex2y - dex1y*dex2x;
         diag->isFloorLike = fabsf(dnrmZ) > sqrtf(dnrmX*dnrmX + dnrmY*dnrmY);
     }
-    /* Diagnostic only (not yet used to change behavior): candidate world-space,
+    /* Diagnostic only (nothing drawn reads it): candidate world-space,
      * camera-orientation-invariant replacement for row01IsBottom/spansCameraCenter.
      * adjSY (below) is built from vY/vZ, i.e. the camera's CURRENT basis -- it rotates
-     * with yaw/pitch, which is exactly why idx=14 flips from pure camera rotation with
-     * no position change. World Z is a fixed axis regardless of camera orientation, so
+     * with yaw/pitch, so a pair tile can flip from pure camera rotation with no
+     * position change. World Z is a fixed axis regardless of camera orientation, so
      * wzRowBot should stay stable under rotation where row01IsBottom does not. Logged
-     * alongside row01Bot to compare across every already-confirmed-working pair surface
-     * before considering a switch. */
+     * alongside row01Bot for comparison on working pair surfaces. */
     if (diag) {
         float rowZ01 = (verts[0].z + verts[1].z) * 0.5f;
         float rowZ23 = (verts[2].z + verts[3].z) * 0.5f;
@@ -300,7 +295,7 @@ void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
         diag->wzSpans = camBelow01 != camBelow23;
     }
     /* Clamp vZ to a minimum of 80 before the perspective divide here
-     * (mirrors GEN-BFHF and SW's fProjectedZ clamp) -- the plain sX/sY
+     * (mirrors SW's fProjectedZ clamp) -- the plain sX/sY
      * computed earlier only guards exact division-by-zero, so as a
      * vertex's vZ approaches a small value, gsx/gsy (and s_bcross's
      * sign) blow up and flip with no genuine backface change happening. */
@@ -324,14 +319,12 @@ void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
     float u03 = uMaxN;
     float u12 = 0.0f;
     /* Real per-frame backface state (mirrors SW's POLYTEX cross-product
-     * test and this file's own GEN-BFHF branch): start from the static
-     * FLIP_HORIZ flip, then toggle it once if the polygon is currently
-     * back-facing on screen. This replaces two earlier, flag-only
-     * approximations (a plain FLIP_HORIZ swap, and an unconditional
-     * "always swap for FLIP_BACKFACE" constant) that each worked for some
-     * FLIP_BACKFACE surfaces and broke others (idx=180 needed the swap,
-     * idx=158's exit wall did not), because neither was actually checking
-     * the surface's real orientation -- only its flags. */
+     * test): start from the static FLIP_HORIZ flip, then toggle it once if
+     * the polygon is currently back-facing on screen. A flag-only rule (a
+     * plain FLIP_HORIZ swap, or always swapping for FLIP_BACKFACE) is not
+     * enough: some FLIP_BACKFACE surfaces need the swap and others do not
+     * (idx=180 needs it, idx=158's exit wall does not), which only the
+     * surface's real orientation tells apart. */
     bool bfBack = (s_bcross < 0.0f);
     if (effectiveFlipH != bfBack) {
         float tmp = u03; u03 = u12; u12 = tmp;
@@ -366,16 +359,13 @@ void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
      * Plain TEXTURE_PAIR walls without FLIP_BACKFACE (e.g. background buildings,
      * idx=96/72) only reach row-detection via spansCameraCenter, and ARE a genuine
      * top/bottom pair -- "nearer to camera" has no meaningful connection to world
-     * top/bottom there (it just means "nearer to ground"), so these keep the
-     * original screen-space `adjSY` formula. The `backwards` flip applied to it,
-     * however, was itself the bug: every reverse-direction sample had
-     * adjSum01>0/adjSum23<0 (the raw, unflipped test already gives the correct
-     * answer), with `backwards=-1` forcing a flip to the wrong value -- i.e. this
-     * flip was never a valid direction correction for this branch, it was copied
-     * over from the FLIP_BACKFACE case without independent verification. Dropping it
-     * (below) is correct in both directions. A pure world-Z comparison (no
-     * `backwards` correction) was tried first and falsified -- kept the raw `adjSY`
-     * formula instead, just without the flip. */
+     * top/bottom there (it just means "nearer to ground"), so these use the
+     * screen-space `adjSY` formula, without the `backwards` flip: every
+     * reverse-direction sample had adjSum01>0/adjSum23<0 (the raw, unflipped test
+     * gives the correct answer), and `backwards=-1` would flip it to the wrong
+     * value, so the flip is not a valid direction correction for this branch.
+     * A pure world-Z comparison (no `backwards` correction) gave wrong results
+     * here. */
     float mx01 = (verts[0].x + verts[1].x) * 0.5f;
     float my01 = (verts[0].y + verts[1].y) * 0.5f;
     float mz01 = (verts[0].z + verts[1].z) * 0.5f;
@@ -384,10 +374,10 @@ void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
     float mz23 = (verts[2].z + verts[3].z) * 0.5f;
     float dx01 = r->camera.viewX - mx01, dy01 = r->camera.viewY - my01, dz01 = r->camera.viewZ - mz01;
     float dx23 = r->camera.viewX - mx23, dy23 = r->camera.viewY - my23, dz23 = r->camera.viewZ - mz23;
-    float d01sq = dx01*dx01 + dy01*dy01 + dz01*dz01;
-    float d23sq = dx23*dx23 + dy23*dy23 + dz23*dz23;
     bool row01IsBottom;
     if ((surfaceFlags & SURFACE_FLAG_FLIP_BACKFACE) != 0) {
+        float d01sq = dx01*dx01 + dy01*dy01 + dz01*dz01;
+        float d23sq = dx23*dx23 + dy23*dy23 + dz23*dz23;
         row01IsBottom = (d01sq > d23sq);
         if (backwards != 0) row01IsBottom = !row01IsBottom;
     } else {
@@ -429,25 +419,25 @@ void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
         diag->cv3 = cv[3];
     }
     scene_gpu_debug_surface_uv_log(diag, "PAIR-Z", texture, surfIdx, surfaceFlags,
-                   flipV, effectiveFlipV, effectiveFlipH,
-                   pair03Left, row01IsBottom,
-                   cu[0], cv[0], cv[2], s_bcross,
-                         verts[0].x, verts[0].y, verts[0].z,
-                         verts[2].x, verts[2].y, verts[2].z,
-                         sY[0], sY[1], sY[2], sY[3]);
+                                   flipV, effectiveFlipV, effectiveFlipH,
+                                   pair03Left, row01IsBottom,
+                                   cu[0], cv[0], cv[2], s_bcross,
+                                   verts[0].x, verts[0].y, verts[0].z,
+                                   verts[2].x, verts[2].y, verts[2].z,
+                                   sY[0], sY[1], sY[2], sY[3]);
 }
 
-void compute_uv_cloud(int surfaceFlags, bool flipH, float uMaxN, float vMaxN,
-                              float cu[4], float cv[4])
+void scene_gpu_compute_uv_cloud(int surfaceFlags, bool flipH, float uMaxN, float vMaxN,
+                                float cu[4], float cv[4])
 {
     /* Cloud quads: fixed vertex-index UV matching SW's set_starts(0):
      *   v0,v3 → U=uMaxN; v1,v2 → U=0   (swapped if flipH)
      *   v0,v1 → V per flipV; v2,v3 → complement
-     * The earlier screen-space pair03IsLeft U detection caused an abrupt
-     * H-mirror at ~90°/270° camera roll: as the quad rolled, the pair sum
-     * threshold crossed and cu flipped (uMax,0,0,uMax)↔(0,uMax,uMax,0).
+     * A screen-space pair03IsLeft U detection must not be used here: it
+     * mirrors the texture abruptly at ~90°/270° camera roll, where the pair
+     * sum threshold is crossed and cu flips (uMax,0,0,uMax)↔(0,uMax,uMax,0).
      * SW (set_starts) never adapts UV to camera roll - it is always fixed
-     * by vertex index - so this detection was wrong. */
+     * by vertex index. */
     bool flipV = (surfaceFlags & SURFACE_FLAG_FLIP_VERT) != 0;
     cu[0] = flipH ? 0.0f : uMaxN;
     cu[1] = flipH ? uMaxN : 0.0f;
@@ -459,10 +449,10 @@ void compute_uv_cloud(int surfaceFlags, bool flipH, float uMaxN, float vMaxN,
     }
 }
 
-void compute_uv_building(const SceneRenderVertex verts[4], int surfaceFlags,
-                                 SceneTextureHandle texture, int surfIdx,
-                                 bool flipH, float uMaxN, float vMaxN,
-                                 float cu[4], float cv[4], SceneGPUUVDiag *diag)
+void scene_gpu_compute_uv_building(const SceneRenderVertex verts[4], int surfaceFlags,
+                                   SceneTextureHandle texture, int surfIdx,
+                                   bool flipH, float uMaxN, float vMaxN,
+                                   float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* Buildings (SURFACE_FLAG_BUILDING / SUBDIVIDE_TYPE_BUILDING):
      * atlas tiles are stored right-way-up; FLIP_VERT must not be applied
@@ -475,17 +465,17 @@ void compute_uv_building(const SceneRenderVertex verts[4], int surfaceFlags,
         cv[k] = isBottom ? vMaxN : 0.0f;
     }
     scene_gpu_debug_surface_uv_log(diag, "BLDG", texture, surfIdx, surfaceFlags,
-                   false, false, flipH, false, false,
-                   cu[0], cv[0], cv[2], 0.0f,
-                   verts[0].x, verts[0].y, verts[0].z,
-                   verts[2].x, verts[2].y, verts[2].z,
-                   0.0f, 0.0f, 0.0f, 0.0f);
+                                   false, false, flipH, false, false,
+                                   cu[0], cv[0], cv[2], 0.0f,
+                                   verts[0].x, verts[0].y, verts[0].z,
+                                   verts[2].x, verts[2].y, verts[2].z,
+                                   0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
-                             SceneTextureHandle texture, int surfIdx,
-                             bool flipH, float uMaxN, float vMaxN,
-                             float cu[4], float cv[4], SceneGPUUVDiag *diag)
+void scene_gpu_compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
+                               SceneTextureHandle texture, int surfIdx,
+                               bool flipH, float uMaxN, float vMaxN,
+                               float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* Roadside signs / adverts (SUBDIVIDE_TYPE_SIGN = 667):
      * same winding convention as general track surfaces; honour FLIP_VERT. */
@@ -498,17 +488,17 @@ void compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
         cv[k] = (isBottom != flipV) ? vMaxN : 0.0f;
     }
     scene_gpu_debug_surface_uv_log(diag, "SIGN", texture, surfIdx, surfaceFlags,
-                   flipV, flipV, flipH, false, false,
-                   cu[0], cv[0], cv[2], 0.0f,
-                   verts[0].x, verts[0].y, verts[0].z,
-                   verts[2].x, verts[2].y, verts[2].z,
-                   0.0f, 0.0f, 0.0f, 0.0f);
+                                   flipV, flipV, flipH, false, false,
+                                   cu[0], cv[0], cv[2], 0.0f,
+                                   verts[0].x, verts[0].y, verts[0].z,
+                                   verts[2].x, verts[2].y, verts[2].z,
+                                   0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfaceFlags,
-                                      SceneTextureHandle texture, int surfIdx,
-                                      bool flipH, float uMaxN, float vMaxN,
-                                      float cu[4], float cv[4], SceneGPUUVDiag *diag)
+void scene_gpu_compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfaceFlags,
+                                        SceneTextureHandle texture, int surfIdx,
+                                        bool flipH, float uMaxN, float vMaxN,
+                                        float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* Non-pair walls: isWall=true but usePair=false (pair texture not
      * loaded for this tile index).  Single-tile fallback; honour FLIP_VERT. */
@@ -521,17 +511,17 @@ void compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfaceFlags
         cv[k] = (isBottom != flipV) ? vMaxN : 0.0f;
     }
     scene_gpu_debug_surface_uv_log(diag, "WALL", texture, surfIdx, surfaceFlags,
-                   flipV, flipV, flipH, false, false,
-                   cu[0], cv[0], cv[2], 0.0f,
-                   verts[0].x, verts[0].y, verts[0].z,
-                   verts[2].x, verts[2].y, verts[2].z,
-                   0.0f, 0.0f, 0.0f, 0.0f);
+                                   flipV, flipV, flipH, false, false,
+                                   cu[0], cv[0], cv[2], 0.0f,
+                                   verts[0].x, verts[0].y, verts[0].z,
+                                   verts[2].x, verts[2].y, verts[2].z,
+                                   0.0f, 0.0f, 0.0f, 0.0f);
 }
 
-void compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
-                           int surfaceFlags, SceneTextureHandle texture, int surfIdx,
-                           bool flipH, float uMaxN, float vMaxN,
-                           float cu[4], float cv[4], SceneGPUUVDiag *diag)
+void scene_gpu_compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                              int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                              bool flipH, float uMaxN, float vMaxN,
+                              float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* General track surfaces: road, ground, mountain sides, concrete
      * barrier walls (non-pair, non-TEXTURE_PAIR), fences, and everything
@@ -552,7 +542,8 @@ void compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
          * that projection isn't a reliable proxy for "which face" the way it
          * is for a flat wall, so it can flip between drive directions even
          * when the underlying quad hasn't changed sides at all (the same
-         * fragility class as wallFrontFacing elsewhere in this file). Nor is
+         * problem as a three-vertex face normal on twisted pair walls, see
+         * scene_render_gpu_quad_world_legacy). Nor is
          * the CONCAVE flag a reliable stand-in for "needs the camera-relative
          * test": adjacent panels of the same physical guardrail can carry
          * different CONCAVE flags despite being geometrically the same kind
@@ -596,9 +587,9 @@ void compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
         cv[k] = (isBottom != flipV) ? vMaxN : 0.0f;
     }
     scene_gpu_debug_surface_uv_log(diag, "GEN", texture, surfIdx, surfaceFlags,
-                   flipV, flipV, flipH, false, false,
-                   cu[0], cv[0], cv[2], bfCross,
-                   verts[0].x, verts[0].y, verts[0].z,
-                   verts[2].x, verts[2].y, verts[2].z,
-                   0.0f, 0.0f, 0.0f, 0.0f);
+                                   flipV, flipV, flipH, false, false,
+                                   cu[0], cv[0], cv[2], bfCross,
+                                   verts[0].x, verts[0].y, verts[0].z,
+                                   verts[2].x, verts[2].y, verts[2].z,
+                                   0.0f, 0.0f, 0.0f, 0.0f);
 }

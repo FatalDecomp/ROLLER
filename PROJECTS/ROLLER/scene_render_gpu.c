@@ -1,23 +1,10 @@
 #include "scene_render_gpu.h"
 #include "crt_filter.h"
 #include "debug_overlay.h"
-#include "polytex.h"              /* startsx, startsy */
-#include "sound.h"                /* pal_addr */
-#include "menu_shaders.h"         /* menu_mesh_* — reused for car pipeline */
-#include "3d.h"                   /* wide_on */
-#include "roller.h"               /* ROLLERTryAcquireGPUSwapchainTexture */
 #include <SDL3/SDL.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <stdbool.h>
-#include <limits.h>
-
-/* palette[256]: correctly filled by setpal(); use instead of pal_addr
- * (pal_addr is the raw 3-byte-per-entry file buffer, which gives wrong G/B
- * channels when read as tColor* because byB and byG are swapped in memory
- * relative to the raw R,G,B file order). */
-extern tColor palette[256];
 
 #include "scene_render_gpu_internal.h"
 
@@ -64,7 +51,7 @@ static SDL_GPUSampleCount clamp_supported_sample_count(SceneRendererGPU *r, SDL_
  *   shift_y = (vpH/2 - ss*(199-centerY)) / (vpH/2)
  *   clip.y += shift_y * fV.z  →  each column j: mvp[j*4+1] += shift_y * mvp[j*4+3]
  */
-float effective_screen_scale(const SceneRendererGPU *r, int viewportHeight)
+float scene_gpu_effective_screen_scale(const SceneRendererGPU *r, int viewportHeight)
 {
     float screenScale = (float)r->proj.screenScale / 64.0f;
 
@@ -120,7 +107,7 @@ void scene_render_gpu_build_vp(const SceneRendererGPU *r, float vp[16])
     int vpW = r->viewportW > 0 ? r->viewportW : 640;
     int vpH = r->viewportH > 0 ? r->viewportH : 400;
     build_mvp(vp, &r->camera, &r->proj, vpW, vpH, r->fovMultiplier,
-              effective_screen_scale(r, vpH));
+              scene_gpu_effective_screen_scale(r, vpH));
 }
 
 bool scene_render_gpu_project_to_ndc(const SceneRendererGPU *r,
@@ -139,7 +126,7 @@ bool scene_render_gpu_project_to_ndc(const SceneRendererGPU *r,
      * false in "Render Scale (native)" mode, which widens vpW independent of
      * winw to show a genuinely wider FOV, not just more pixels for the same
      * content. Projecting straight from camera-space is correct in every mode. */
-    float ss   = effective_screen_scale(r, vpH);
+    float ss   = scene_gpu_effective_screen_scale(r, vpH);
     float fovX = (2.0f * r->camera.fovScale * r->fovMultiplier * ss) / (float)vpW;
     float fovY = (2.0f * r->camera.fovScale * r->fovMultiplier * ss) / (float)vpH;
     float horizon_y = ss * (199.0f - (float)r->proj.centerY);
@@ -168,13 +155,13 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
     if (!r) return NULL;
     r->device = device;
     r->window = window;
-    /* F-S1 deliberately preserves the established windowed format while the
-     * new windowless path uses its fixed editor-facing RGBA8 target.  The
-     * readback API normalizes either format before comparison. */
+    /* A windowed renderer renders in the swapchain's format; the windowless
+     * (editor) renderer uses a fixed RGBA8 target. The readback API
+     * normalizes either format before comparison. */
     r->colorTargetFormat = window
         ? SDL_GetGPUSwapchainTextureFormat(device, window)
         : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    r->anisotropyLevel = 3;   /* default 16x, matches old hardcoded value */
+    r->anisotropyLevel = 3;   /* default 16x */
     r->renderScale     = 1.0f;
     r->gamma           = 1.0f;
     r->fogColor[0]     = 0.70f;  /* light sky-grey fog */
@@ -227,7 +214,7 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
     r->vertexXfer = SDL_CreateGPUTransferBuffer(device, &tbi);
     if (!r->vertexBuf || !r->vertexXfer) goto fail;
 
-    /* ---- Ground strip vertex buffer (6 verts, constant size) ---- */
+    /* ---- Sky polygon vertex buffer (9 verts, constant size) ---- */
     {
         Uint32 gvSize = 9 * sizeof(SceneGPUVertex);  /* max 3 triangles for 5-vertex polygon */
         SDL_GPUBufferCreateInfo gbi = { .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = gvSize };
@@ -599,7 +586,7 @@ void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
         return;
     }
 
-    /* Release MSAA textures — recreated in the next end_frame at the right size. */
+    /* Release MSAA textures - recreated in the next end_frame at the right size. */
     if (r->msaaTex)      { SDL_ReleaseGPUTexture(r->device, r->msaaTex);      r->msaaTex      = NULL; }
     if (r->msaaDepthTex) { SDL_ReleaseGPUTexture(r->device, r->msaaDepthTex); r->msaaDepthTex = NULL; }
     r->msaaW = 0; r->msaaH = 0;

@@ -34,13 +34,13 @@ static int scene_gpu_texture_bank_sort_owner(const SceneGPUTextureSlot *slot, in
  *
  * DrawTrack3 (drawtrk3.c, shared SW/GPU code) decides which track chunks to
  * queue based on a CPU-side chunk-count window -- with "Draw distance"
- * (g_fDrawDistanceFraction, a 0.0-1.0 slider; 1.0 = old "Infinite draw
- * distance" checkbox) turned up, that window grows toward the ENTIRE track
- * (TrackSize approaching TRAK_LEN-1) instead of the normal ~24-48 local
- * chunks. Every polygon DrawTrack3 decides to queue reaches this function
- * and, until now, got the full GPU treatment (texture resolution, UV setup,
- * vertex generation, draw-command creation) regardless of whether it was actually
- * on screen. On a curving/looping track most of those extra chunks are
+ * (g_fDrawDistanceFraction, a 0.0-1.0 slider) turned up, that window grows
+ * toward the ENTIRE track (TrackSize approaching TRAK_LEN-1) instead of the
+ * normal ~24-48 local chunks. Every polygon DrawTrack3 decides to queue
+ * reaches this function and, without this cull, would get the full GPU
+ * treatment (texture resolution, UV setup, vertex generation, draw-command
+ * creation) regardless of whether it is actually on screen. On a
+ * curving/looping track most of those extra chunks are
  * geometrically behind the camera or off to the side, not visible -- so
  * culling them here, before any of that downstream work, recovers most of
  * the lost performance from turning on unlimited draw distance (SW never
@@ -73,7 +73,7 @@ static bool scene_render_gpu_quad_frustum_culled(const SceneRendererGPU *r,
     float up_x    = r->proj.view[0][1], up_y    = r->proj.view[1][1], up_z    = r->proj.view[2][1];
     int   vpW = r->viewportW > 0 ? r->viewportW : 640;
     int   vpH = r->viewportH > 0 ? r->viewportH : 400;
-    float ss   = effective_screen_scale(r, vpH);
+    float ss   = scene_gpu_effective_screen_scale(r, vpH);
     float fovX = (2.0f * r->camera.fovScale * r->fovMultiplier * ss) / (float)vpW;
     float fovY = (2.0f * r->camera.fovScale * r->fovMultiplier * ss) / (float)vpH;
 
@@ -97,7 +97,8 @@ static bool scene_render_gpu_quad_frustum_culled(const SceneRendererGPU *r,
  * World quad drawing
  *
  * Callers always set verts[i].u = verts[i].v = 0 (confirmed in drawtrk3.c).
- * UVs come from startsx[4] / startsy[4] globals (16.16 fixed-point).
+ * UVs are computed per quad by the UV rules (scene_render_gpu_uv.c) from the
+ * vertices and surface flags; the SW startsx/startsy globals are not read.
  * -------------------------------------------------------------------------- */
 
 /* Smallest screen cross product, in square software-renderer pixels, that the
@@ -173,11 +174,11 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
      * (polytex.c, confirmed by reading). */
     bool isBackTexSign = false;
     if ((surfaceFlags & SURFACE_FLAG_BACK) && slot) {
-        /* Gated to isFloorLike: applying the screen-space test unconditionally regressed
-         * genuinely-vertical walls. Some twisted/rotated CONCAVE quads have a face normal
+        /* Gated to isFloorLike: the screen-space test gives wrong results on
+         * genuinely vertical walls. Some twisted/rotated CONCAVE quads have a face normal
          * that's "floor-like" (nrmZ-dominant) despite looking like a vertical wall, and flags
-         * alone can't distinguish the two cases. Non-floor-like quads keep the original
-         * world-space face-normal dot product, which has never been reported broken for
+         * alone can't distinguish the two cases. Non-floor-like quads use the
+         * world-space face-normal dot product, which has no known failure on
          * actual walls. */
         float ex1x = verts[1].x - verts[0].x, ex1y = verts[1].y - verts[0].y, ex1z = verts[1].z - verts[0].z;
         float ex2x = verts[3].x - verts[0].x, ex2y = verts[3].y - verts[0].y, ex2z = verts[3].z - verts[0].z;
@@ -254,9 +255,9 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
 
     /* No CPU backface cull for track surfaces. SW's scan-line renderer implicitly
      * culls back-facing polygons (reversed winding -> empty scanline spans); a GPU
-     * screen-space cross-product equivalent was tried but was unreliable near the
-     * near-plane (clamping artefacts flipped the sign on valley/slope surfaces) and
-     * incorrectly hid roads seen from below. Track surfaces are thin single-face
+     * screen-space cross-product equivalent is unreliable near the near-plane
+     * (clamping artefacts flip the sign on valley/slope surfaces) and incorrectly
+     * hides roads seen from below. Track surfaces are thin single-face
      * quads, so rendering both sides is harmless -- the depth buffer handles
      * ordering. Buildings/signs are still culled earlier by building.c. SW itself
      * also bypasses its own facing_ok check for CONCAVE outer-wall sections
@@ -266,19 +267,15 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
      * diagnostic found no separate quad at those positions in either renderer;
      * concluded to be a SW rasterizer artifact.) */
 
-    /* wallFrontFacing (front/back suppression of the pair texture) was removed.
-     * It used to check which side of a face normal -- built from just 3 of the
-     * quad's 4 vertices (v0,v1,v2) -- the camera was on, falling back to a single
-     * plain tile when it read as "behind" the wall plane. That 3-vertex normal is
-     * unreliable for any twisted/rolled track structure: gating it off for
-     * isFloorLike quads fixed one corkscrew instance (idx=8), gating it off for all
-     * CONCAVE quads fixed a residual instance of the same tile, but a THIRD instance
-     * on a different track (idx=24, not CONCAVE, also not isFloorLike by this test)
-     * proved neither exemption was enough. Removed the suppression entirely instead
-     * of adding a fourth exemption -- same reasoning as the CPU backface-cull
-     * removal above (thin single-face quads render fine from both sides) -- unless
-     * a real single-sided sign-wall is ever found to depend on the plain-color
-     * fallback, which hasn't been confirmed to exist in this codebase. */
+    /* No front/back suppression of the pair texture. A test of which side of a
+     * face normal -- built from just 3 of the quad's 4 vertices (v0,v1,v2) -- the
+     * camera is on, falling back to a single plain tile when it reads as "behind"
+     * the wall plane, is unreliable for any twisted/rolled track structure: it
+     * fails on corkscrew pair quads (idx=8), and exempting isFloorLike and CONCAVE
+     * quads is not enough (idx=24 on another track is neither and fails too). Same
+     * reasoning as for the missing CPU backface cull above (thin single-face quads
+     * render fine from both sides). No single-sided sign-wall that depends on a
+     * plain-color fallback is known in this codebase. */
 
     if (slot) {
         int bankOwner = scene_gpu_texture_bank_sort_owner(slot, (int)texture);
@@ -345,7 +342,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
             if (!gpuTex) return;
         } else {
             int colorIdx = surfaceFlags & SURFACE_MASK_TEXTURE_INDEX;
-            gpuTex = get_flat_color_texture(r, colorIdx);
+            gpuTex = scene_gpu_get_flat_color_texture(r, colorIdx);
             gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_FLAT, 0, colorIdx);
             if (!gpuTex) return;
         }
@@ -353,14 +350,15 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
     }
 
     /* Glass walls carry SURFACE_FLAG_TRANSPARENT; include them in the blend pass
-     * so their alpha=0 (palette-index-0) pixels are correctly discarded.
+     * so their alpha=0 (palette-index-0) pixels blend away (the blend pipeline
+     * uses alpha blending; its shader game_scene_pixel_blend does not discard).
      * Building/sign quads go through the building pipeline (opaque but with
-     * LESS_OR_EQUAL depth compare + bias) so signs sitting on wall surfaces
-     * aren't hidden by the wall's already-written depth value.
-     * PARTIAL_TRANS polygons (e.g. looping ceiling) must NOT use sfBl: their
-     * textures can be entirely palette-index-0 (solid dark colour), and sfBl
-     * would discard every pixel → invisible. Route them through the building
-     * pipeline (sfOp, no alpha discard, LESS_OR_EQUAL) so the colour renders. */
+     * LESS_OR_EQUAL depth compare; BF_BUILDING adds a depth bias) so signs
+     * sitting on wall surfaces aren't hidden by the wall's already-written depth
+     * value. PARTIAL_TRANS polygons (e.g. looping ceiling) also go through the
+     * building pipelines (opaque, depth write, LESS_OR_EQUAL), not the blend
+     * pipeline. Their shader game_scene_pixel discards alpha < 0.5, so
+     * palette-index-0 texels (alpha 0) are not drawn on this path either. */
     bool isTree = (surfaceFlags & SURFACE_FLAG_GPU_IS_TREE) != 0
               && (options.subdivideType == SCENE_RENDER_SUBDIVIDE_TYPE_BUILDING
                   || options.subdivideType == SCENE_RENDER_SUBDIVIDE_TYPE_SIGN);
@@ -389,7 +387,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         kind = SCENE_GPU_DRAW_OPAQUE;
 
     float cu[4], cv[4];
-    bool splitAValid = true; /* triangulation diagonal, see compute_uv_pair_x */
+    bool splitAValid = true; /* triangulation diagonal, see scene_gpu_compute_uv_pair_x */
     if (isTrackDarken && r->emulateSoftwareTrackDarkenBorder) {
         cu[0] = 0.0f; cv[0] = 0.0f;
         cu[1] = 1.0f; cv[1] = 0.0f;
@@ -412,7 +410,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
 
         bool flipH = (surfaceFlags & SURFACE_FLAG_FLIP_HORIZ) != 0;
 
-        /* Dispatch to the per-case UV function -- see each compute_uv_* in
+        /* Dispatch to the per-case UV function -- see each scene_gpu_compute_uv_* in
          * scene_render_gpu_uv.c for that case's own logic and comments. */
         if (usePair) {
             /* Both wall families use the same Standard winding: v0=TL, v1=TR, v2=BR, v3=BL.
@@ -424,21 +422,21 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
              *     another → |v0.z-v3.z|=0, |v0.z-v1.z|>0 → 0<dz = true. */
             bool layoutB = fabsf(verts[0].z - verts[3].z) < fabsf(verts[0].z - verts[1].z);
             if (layoutB)
-                splitAValid = compute_uv_pair_x(r, verts, surfaceFlags, texture, surfIdx,
+                splitAValid = scene_gpu_compute_uv_pair_x(r, verts, surfaceFlags, texture, surfIdx,
                                    isBuilding, flipH, uMaxN, vMaxN, cu, cv, diag);
             else
-                compute_uv_pair_z(r, verts, surfaceFlags, texture, surfIdx,
+                scene_gpu_compute_uv_pair_z(r, verts, surfaceFlags, texture, surfIdx,
                                    isBuilding, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else if (isCloud) {
-            compute_uv_cloud(surfaceFlags, flipH, uMaxN, vMaxN, cu, cv);
+            scene_gpu_compute_uv_cloud(surfaceFlags, flipH, uMaxN, vMaxN, cu, cv);
         } else if (isBuilding) {
-            compute_uv_building(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
+            scene_gpu_compute_uv_building(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else if (isSign) {
-            compute_uv_sign(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
+            scene_gpu_compute_uv_sign(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else if (isWall) {
-            compute_uv_wall_fallback(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
+            scene_gpu_compute_uv_wall_fallback(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else {
-            compute_uv_gen(r, verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
+            scene_gpu_compute_uv_gen(r, verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         }
     }
 
@@ -450,10 +448,9 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         return;
     }
 
-    /* Near-plane fix (part 2 of 2): push each vertex forward along the camera
-     * forward direction until fVz >= SCENE_GPU_NEAR.  Part 1 (backface check
-     * above) stops near-camera quads from being incorrectly culled; this part
-     * stops the GPU from hardware-clipping the surviving near-camera vertices.
+    /* Near-plane fix: push each vertex forward along the camera forward
+     * direction until fVz >= SCENE_GPU_NEAR. This stops the GPU from
+     * hardware-clipping near-camera vertices.
      * The SW renderer does fWorldZ = max(fWorldZ, NEAR) per vertex, keeping
      * camera-space X and Y unchanged - pushing along the camera forward axis
      * in world space is mathematically identical.  Only applied when fVz > 0
@@ -477,7 +474,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
     int base = r->vertexCount;
     static const int orderA[6] = {0,1,2, 0,2,3};
     static const int orderB[6] = {1,2,3, 1,3,0};
-    /* Diagonal decision from compute_uv_pair_x (its floor-like CONCAVE block);
+    /* Diagonal decision from scene_gpu_compute_uv_pair_x (its floor-like CONCAVE block);
      * splitAValid stays true for every other quad, so this only changes the
      * triangles of floor-like CONCAVE pair quads. */
     const int *order = splitAValid ? orderA : orderB;
@@ -493,10 +490,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
      * per-object model matrix, vertices are already absolute world-space),
      * which is identical for every quad in one view/frame -- it's pushed
      * once per view instead (see scene_render_gpu_end_frame/
-     * scene_render_gpu_flush_secondary_view). This used to rebuild the full
-     * matrix and memcmp it against the last draw command on every single
-     * quad; both were redundant CPU work at typical (let alone unlimited)
-     * draw distances. */
+     * scene_render_gpu_flush_secondary_view in scene_render_gpu_passes.c). */
     SceneGPUDrawCmd *last = r->drawCmdCount > 0 ? &r->drawCmds[r->drawCmdCount-1] : NULL;
     bool batch = last && last->texture == gpuTex && last->kind == kind
               && last->forceNearest == isCloud;

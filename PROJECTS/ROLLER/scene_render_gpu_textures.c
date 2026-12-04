@@ -10,30 +10,31 @@
 #include <string.h>
 #include <stdbool.h>
 
-/* Filled by setpal() (see the same declaration in scene_render_gpu.c). */
+/* palette[256]: correctly filled by setpal(); use instead of pal_addr
+ * (pal_addr is the raw 3-byte-per-entry file buffer, which gives wrong G/B
+ * channels when read as tColor* because byB and byG are swapped in memory
+ * relative to the raw R,G,B file order). */
 extern tColor palette[256];
 
 static const float g_sceneGpuShadeFactor[SCENE_GPU_SHADE_LEVELS] = {
     0.8f, 0.6f, 0.4f, 0.2f, 0.3f
 };
 
-void indexed_to_rgba(const uint8 *src, const tColor *pal,
-                             uint8 *dst, int count)
+void scene_gpu_indexed_to_rgba(const uint8 *src, const tColor *pal,
+                               uint8 *dst, int count)
 {
     /* dst is typically SDL_MapGPUTransferBuffer-mapped memory (upload-heap,
      * often write-combined/uncached on the CPU side) -- four separate 1-byte
      * stores per pixel there is dramatically slower than one combined 4-byte
      * store, since WC write-combining buffers need a full aligned burst to
-     * combine efficiently. Confirmed via CPU frame-time instrumentation: a
-     * first attempt at this fix (precomputed LUT, but still 4 byte stores
-     * per pixel) barely moved the ~4.8-5.4ms/frame HUD-convert cost, which
-     * only dropping the (byR*255)/63 divisions should NOT have left
-     * unchanged if division were the real bottleneck -- the byte-store
-     * pattern is. Fixed by packing dst as uint32_t and writing one store per
-     * pixel; the LUT is also now a pure uint32 pack (R,G,B,A memory order,
+     * combine efficiently (measured with the CPU frame-time counters: a LUT
+     * with 4 byte stores per pixel barely changes the ~4.8-5.4ms/frame
+     * HUD-convert cost, so the byte-store pattern, not the (byR*255)/63
+     * division, is the bottleneck). So dst is written as uint32_t, one store
+     * per pixel; the LUT is a pure uint32 pack (R,G,B,A memory order,
      * matching SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, native byte order on
      * this little-endian target), so per-pixel work is one table read + one
-     * store, no division either way. */
+     * store, no division. */
     uint32_t lut[256];
     if (!pal) {
         for (int i = 0; i < 256; i++) lut[i] = 0xFFFF00FFu; /* magenta, opaque: R=FF G=00 B=FF A=FF (memory order R,G,B,A) */
@@ -75,18 +76,14 @@ static Uint32 mip_level_count(int w, int h)
  * one-off/small textures created once at init or on demand: flat-color
  * cache entries, car/menu atlases, HUD fallback textures. Not for per-frame
  * streaming data, which needs a cycled transfer buffer instead -- see the
- * cycle=true comments elsewhere in this file).
+ * cycle=true comments in scene_render_gpu_passes.c).
  *
  * generateMipmaps: true for textures sampled at a range of distances (track
  * tiles, flat-color fills that can appear far away); false for textures
  * always shown at native/fixed size (menu UI, car body atlases), where mip
  * levels would be wasted generation work for no visual benefit.
  *
- * Consolidated 2026-07-06 from three near-identical copies (this function,
- * game_render_hardware.c's hw_upload_rgba, menu_render_gpu.c's UploadRGBA)
- * that had silently drifted apart: the menu copy had grown extra input/cp
- * validation the other two lacked (adopted here for all callers), and only
- * this copy generated mipmaps (now a parameter instead of hidden behavior). */
+ * Also used by game_render_hardware.c, menu_render_gpu.c and gpu_parity.c. */
 SDL_GPUTexture *scene_render_gpu_upload_rgba(SDL_GPUDevice *dev, const uint8 *rgba,
                                               int w, int h, bool generateMipmaps)
 {
@@ -138,9 +135,8 @@ SDL_GPUTexture *scene_render_gpu_upload_rgba(SDL_GPUDevice *dev, const uint8 *rg
 /* Uploads a data buffer as a new GPU buffer (vertex/index/etc.), acquiring
  * and submitting its own dedicated command buffer synchronously -- see
  * scene_render_gpu_upload_rgba for why (one-off buffers, not per-frame
- * streaming data). Consolidated 2026-07-06 from three near-identical copies
- * (this function, game_render_hardware.c's hw_upload_gpu_buffer,
- * menu_render_gpu.c's UploadGPUBuffer). */
+ * streaming data). Also used by game_render_hardware.c, menu_render_gpu.c
+ * and gpu_parity.c. */
 SDL_GPUBuffer *scene_render_gpu_upload_buffer(SDL_GPUDevice *dev, SDL_GPUBufferUsageFlags usage,
                                                const void *data, Uint32 size)
 {
@@ -176,7 +172,7 @@ SDL_GPUBuffer *scene_render_gpu_upload_buffer(SDL_GPUDevice *dev, SDL_GPUBufferU
     return buf;
 }
 
-SDL_GPUTexture *get_flat_color_texture(SceneRendererGPU *r, int colorIdx)
+SDL_GPUTexture *scene_gpu_get_flat_color_texture(SceneRendererGPU *r, int colorIdx)
 {
     if (colorIdx < 0 || colorIdx >= 256) return NULL;
     if (r->flatColorCache[colorIdx]) return r->flatColorCache[colorIdx];
@@ -194,7 +190,7 @@ SDL_GPUTexture *get_flat_color_texture(SceneRendererGPU *r, int colorIdx)
 
 SDL_GPUTexture *scene_render_gpu_get_flat_color_texture(SceneRendererGPU *r, int colorIdx)
 {
-    return r ? get_flat_color_texture(r, colorIdx) : NULL;
+    return r ? scene_gpu_get_flat_color_texture(r, colorIdx) : NULL;
 }
 
 /* Texture part of scene_render_gpu_create. */
@@ -393,13 +389,14 @@ void scene_render_gpu_set_lod_bias(SceneRendererGPU *r, float bias)
 }
 
 /* --------------------------------------------------------------------------
- * Texture management
+ * Texture banks
  * -------------------------------------------------------------------------- */
 
-/* Like upload_rgba but records the upload into an EXISTING copy pass without
- * submitting the command buffer. The caller owns cmd/cp and must submit after
- * all tiles are staged. Returns the transfer buffer (caller releases it after
- * the submit); sets *out_tex on success, NULL on failure. */
+/* Like scene_render_gpu_upload_rgba but records the upload into an EXISTING
+ * copy pass without submitting the command buffer. The caller owns cmd/cp
+ * and must submit after all tiles are staged. Returns the transfer buffer
+ * (caller releases it after the submit); sets *out_tex on success, NULL on
+ * failure. */
 static SDL_GPUTransferBuffer *stage_rgba_upload(SDL_GPUDevice *dev,
                                                  SDL_GPUCopyPass *cp,
                                                  const uint8 *rgba, int w, int h,
@@ -468,7 +465,7 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
     /* Convert full atlas to RGBA once, then extract each tile. */
     uint8 *atlasRgba = malloc((size_t)(width * height * 4));
     if (!atlasRgba) return SCENE_TEXTURE_HANDLE_INVALID;
-    indexed_to_rgba(pixelData, palette, atlasRgba, width * height);
+    scene_gpu_indexed_to_rgba(pixelData, palette, atlasRgba, width * height);
 
     uint8 *tileRgba = malloc((size_t)(tileSize * tileSize * 4));
     if (!tileRgba) { free(atlasRgba); return SCENE_TEXTURE_HANDLE_INVALID; }
@@ -481,9 +478,8 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
     s->tex_idx     = tex_idx;
     s->texHalfRes  = texHalfRes;
     s->in_use      = 1;
-    /* Ownership of atlasRgba transfers here (see the final `free(atlasRgba)`
-     * below being removed for the success path) -- kept alive for on-demand
-     * PNG export of a picked tile/pair. */
+    /* Ownership of atlasRgba transfers here (it is not freed on the success
+     * path) -- kept alive for on-demand PNG export of a picked tile/pair. */
     s->atlasRgbaCopy = atlasRgba;
     s->atlasWidth    = width;
     s->atlasHeight   = height;

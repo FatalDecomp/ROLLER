@@ -441,8 +441,8 @@ class EditorWindowlessGpuTests(unittest.TestCase):
     def _assert_every_projection_uses_effective_screen_scale(self) -> None:
         # A projection path is any fovX/fovY computed from the camera's
         # fovScale. Its screen scale `ss` must come from
-        # effective_screen_scale(r, vpH), directly or through a parameter
-        # that every caller fills with it.
+        # scene_gpu_effective_screen_scale(r, vpH), directly or through a
+        # parameter that every caller fills with it.
         code = self.sources.code
         paths = set()
         for match in re.finditer(r"\bfov([XY])\s*=\s*([^;]*\bfovScale\b[^;]*);", code):
@@ -455,8 +455,8 @@ class EditorWindowlessGpuTests(unittest.TestCase):
             assignments = re.findall(r"\bss\s*=(?!=)\s*([^;]+);", before)
             self.assertTrue(assignments, f"{where}: ss is not assigned")
             scale = assignments[-1].strip()
-            if scale.startswith("effective_screen_scale("):
-                self.assertEqual(scale, "effective_screen_scale(r, vpH)", where)
+            if scale.startswith("scene_gpu_effective_screen_scale("):
+                self.assertEqual(scale, "scene_gpu_effective_screen_scale(r, vpH)", where)
                 if axis == "Y":
                     self.assertRegex(value, r"/\s*\(float\)\s*vpH\b", where)
             else:
@@ -464,13 +464,13 @@ class EditorWindowlessGpuTests(unittest.TestCase):
                     function.header,
                     rf"\b{re.escape(scale)}\s*[,)]",
                     f"{where}: ss = {scale} is neither "
-                    "effective_screen_scale(r, vpH) nor a parameter",
+                    "scene_gpu_effective_screen_scale(r, vpH) nor a parameter",
                 )
                 calls = self.sources.calls(function.name)
                 self.assertTrue(calls, f"{where}: {function.name} is never called")
                 for arguments in calls:
                     self.assertIn(
-                        "effective_screen_scale(r, vpH)",
+                        "scene_gpu_effective_screen_scale(r, vpH)",
                         arguments,
                         f"{function.name}({arguments})",
                     )

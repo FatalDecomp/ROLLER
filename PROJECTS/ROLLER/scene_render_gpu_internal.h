@@ -165,8 +165,8 @@ struct SceneRendererGPU {
     SDL_GPUGraphicsPipeline *blendPipeline;
     SDL_GPUGraphicsPipeline *buildingPipeline;   /* opaque + LESS_OR_EQUAL; for PT and isBuilding surfaces */
     SDL_GPUGraphicsPipeline *bfBuildingPipeline; /* like buildingPipeline + small depth bias; for PT|FLIP_BACKFACE fence panels coplanar with walls */
-    SDL_GPUGraphicsPipeline *signPipeline;          /* LESS_OR_EQUAL + neg bias + CULL_BACK: building signs (MSAA fallback) */
-    SDL_GPUGraphicsPipeline *signBkPipeline;        /* same + CULL_NONE: gen BK BF sign content (MSAA fallback) */
+    SDL_GPUGraphicsPipeline *signPipeline;          /* LESS_OR_EQUAL + neg bias + CULL_BACK: building signs (MSAA fallback, secondary views) */
+    SDL_GPUGraphicsPipeline *signBkPipeline;        /* same + CULL_NONE: gen BK BF sign content (MSAA fallback, secondary views) */
     SDL_GPUGraphicsPipeline *signDepthPipeline;     /* COMPARE_ALWAYS + no depth write + CULL_BACK + depth-check shader */
     SDL_GPUGraphicsPipeline *signBkDepthPipeline;   /* same + CULL_NONE */
     SDL_GPUGraphicsPipeline *treePipeline;          /* LESS_OR_EQUAL + no depth write + CULL_NONE: tree billboards (bias factors set, bias not enabled) */
@@ -183,7 +183,7 @@ struct SceneRendererGPU {
     SDL_GPUSampler          *samplerNearest; /* always-nearest, mip 0 only: clouds, sky, sign depth copy, HUD */
 
     SDL_GPUTexture *depthTex;
-    SDL_GPUTexture *signDepthCopyTex; /* depth snapshot taken after BUILDING, before SIGN; sampled by sign depth-check shader */
+    SDL_GPUTexture *signDepthCopyTex; /* depth snapshot taken after everything else in the main pass, before SIGN; sampled by sign depth-check shader */
     int             depthTexW, depthTexH;
 
 
@@ -211,11 +211,9 @@ struct SceneRendererGPU {
     int              peakVertexCount;
     /* Actual GPU-level SDL_DrawGPUPrimitives/BindGPUFragmentSamplers calls
      * this frame (world-quad geometry only: draw_cmd_kind), reset every
-     * begin_frame. drawCmdCount above is just the queued
-     * METADATA count -- sorting by texture (compare_draw_order) cut rebinds
-     * but not draw-call count, since each metadata entry still got its own
-     * draw call regardless. gpuDrawCallsThisFrame is the real number after
-     * merging vertex-contiguous same-texture commands in draw_cmd_kind. */
+     * begin_frame. drawCmdCount above is just the queued METADATA count;
+     * gpuDrawCallsThisFrame is the real number after merging
+     * vertex-contiguous same-texture commands in draw_cmd_kind. */
     int              gpuDrawCallsThisFrame;
     int              gpuBindsThisFrame;
     /* Capacity drops in the current frame, reset by begin_frame. Secondary
@@ -247,14 +245,12 @@ struct SceneRendererGPU {
                                         * buffer) -- isolates a GPU-availability
                                         * stall from the actual memcpy/copy-pass cost. */
     Uint64           vertexUploadNs;
-    Uint64           hudUploadNs;      /* indexed_to_rgba (full hudW*hudH CPU convert,
+    Uint64           hudUploadNs;      /* scene_gpu_indexed_to_rgba (full hudW*hudH CPU convert,
                                         * same cost every frame regardless of scene
-                                        * complexity) + HUD texture upload -- prime
-                                        * suspect for uploadNs staying ~flat regardless
-                                        * of vertex count. */
+                                        * complexity) + HUD texture upload. */
     Uint64           hudMapWaitNs;     /* subset of hudUploadNs: HUD transfer buffer's
                                         * own SDL_MapGPUTransferBuffer call alone. */
-    Uint64           hudConvertNs;     /* subset of hudUploadNs: indexed_to_rgba call
+    Uint64           hudConvertNs;     /* subset of hudUploadNs: scene_gpu_indexed_to_rgba call
                                         * alone (CPU palette lookup, hudPixelCount
                                         * iterations) -- isolates the CPU conversion
                                         * cost from the surrounding GPU upload calls. */
@@ -364,7 +360,7 @@ struct SceneRendererGPU {
     /* MSAA render target for the secondary-view pass (only allocated when
      * msaaSampleCount > 1), resolved into secondaryColorTex/DepthTex above --
      * mirrors the main view's msaaTex->offscreenTex pattern (ensure_msaa_
-     * textures). Without this, flush_secondary_view was binding the shared
+     * textures). Without it, flush_secondary_view would bind the shared
      * scene pipelines (built with sample_count = msaaSampleCount) into a
      * render pass targeting single-sample secondaryColorTex/DepthTex -- a
      * pipeline/render-pass sample-count mismatch that's invalid on Vulkan/
@@ -503,7 +499,7 @@ void scene_gpu_pipelines_release_all(SceneRendererGPU *r);
 
 /* SW screen scale (proj.screenScale / 64) scaled to the viewport height when a
  * projection reference height is set. Every projection path uses it. */
-float effective_screen_scale(const SceneRendererGPU *r, int viewportHeight);
+float scene_gpu_effective_screen_scale(const SceneRendererGPU *r, int viewportHeight);
 
 /* --------------------------------------------------------------------------
  * Textures (scene_render_gpu_textures.c)
@@ -512,12 +508,12 @@ float effective_screen_scale(const SceneRendererGPU *r, int viewportHeight);
 /* Converts `count` palette indices to RGBA8 (6-bit palette channels scaled to
  * 0-255, index 0 transparent, magenta when pal is NULL). Used for the texture
  * banks and the HUD upload. */
-void indexed_to_rgba(const uint8 *src, const tColor *pal,
-                     uint8 *dst, int count);
+void scene_gpu_indexed_to_rgba(const uint8 *src, const tColor *pal,
+                               uint8 *dst, int count);
 
 /* The cached 4x4 solid texture of palette colour colorIdx (created on first
  * use), or NULL for an index outside 0-255 or when its upload failed. */
-SDL_GPUTexture *get_flat_color_texture(SceneRendererGPU *r, int colorIdx);
+SDL_GPUTexture *scene_gpu_get_flat_color_texture(SceneRendererGPU *r, int colorIdx);
 
 /* Called by scene_render_gpu_create: clears the tex_idx to handle table and
  * creates the two samplers, the darken texture and the shade level textures. */
@@ -609,44 +605,44 @@ void scene_gpu_debug_render_stats(SceneRendererGPU *r);
 
 /* Pair texture, X-facing case. Returns true when the quad is drawn as
  * triangles (0,1,2) and (0,2,3), false for (1,2,3) and (1,3,0). */
-bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
-                       int surfaceFlags, SceneTextureHandle texture, int surfIdx,
-                       bool isBuilding, bool flipH, float uMaxN, float vMaxN,
-                       float cu[4], float cv[4], SceneGPUUVDiag *diag);
+bool scene_gpu_compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                                 int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                                 bool isBuilding, bool flipH, float uMaxN, float vMaxN,
+                                 float cu[4], float cv[4], SceneGPUUVDiag *diag);
 
 /* Pair texture, Z-facing case. Reads the camera in r and the global
  * backwards (drawtrk3.c). */
-void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
-                       int surfaceFlags, SceneTextureHandle texture, int surfIdx,
-                       bool isBuilding, bool flipH, float uMaxN, float vMaxN,
-                       float cu[4], float cv[4], SceneGPUUVDiag *diag);
+void scene_gpu_compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                                 int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                                 bool isBuilding, bool flipH, float uMaxN, float vMaxN,
+                                 float cu[4], float cv[4], SceneGPUUVDiag *diag);
 
 /* Cloud quad: fixed by vertex index. */
-void compute_uv_cloud(int surfaceFlags, bool flipH, float uMaxN, float vMaxN,
-                      float cu[4], float cv[4]);
+void scene_gpu_compute_uv_cloud(int surfaceFlags, bool flipH, float uMaxN, float vMaxN,
+                                float cu[4], float cv[4]);
 
 /* Building: fixed by vertex index, FLIP_VERT ignored. */
-void compute_uv_building(const SceneRenderVertex verts[4], int surfaceFlags,
-                         SceneTextureHandle texture, int surfIdx,
-                         bool flipH, float uMaxN, float vMaxN,
-                         float cu[4], float cv[4], SceneGPUUVDiag *diag);
+void scene_gpu_compute_uv_building(const SceneRenderVertex verts[4], int surfaceFlags,
+                                   SceneTextureHandle texture, int surfIdx,
+                                   bool flipH, float uMaxN, float vMaxN,
+                                   float cu[4], float cv[4], SceneGPUUVDiag *diag);
 
 /* Roadside sign or advert: fixed by vertex index, FLIP_VERT honoured. */
-void compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
-                     SceneTextureHandle texture, int surfIdx,
-                     bool flipH, float uMaxN, float vMaxN,
-                     float cu[4], float cv[4], SceneGPUUVDiag *diag);
+void scene_gpu_compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
+                               SceneTextureHandle texture, int surfIdx,
+                               bool flipH, float uMaxN, float vMaxN,
+                               float cu[4], float cv[4], SceneGPUUVDiag *diag);
 
 /* Wall whose tile has no pair texture: single-tile fallback. */
-void compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfaceFlags,
-                              SceneTextureHandle texture, int surfIdx,
-                              bool flipH, float uMaxN, float vMaxN,
-                              float cu[4], float cv[4], SceneGPUUVDiag *diag);
+void scene_gpu_compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfaceFlags,
+                                        SceneTextureHandle texture, int surfIdx,
+                                        bool flipH, float uMaxN, float vMaxN,
+                                        float cu[4], float cv[4], SceneGPUUVDiag *diag);
 
 /* General track surface (road, ground, barriers, fences and the rest). */
-void compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
-                    int surfaceFlags, SceneTextureHandle texture, int surfIdx,
-                    bool flipH, float uMaxN, float vMaxN,
-                    float cu[4], float cv[4], SceneGPUUVDiag *diag);
+void scene_gpu_compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                              int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                              bool flipH, float uMaxN, float vMaxN,
+                              float cu[4], float cv[4], SceneGPUUVDiag *diag);
 
 #endif /* SCENE_RENDER_GPU_INTERNAL_H */

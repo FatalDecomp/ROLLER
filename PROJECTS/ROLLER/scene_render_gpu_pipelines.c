@@ -142,9 +142,10 @@ static SDL_GPUGraphicsPipeline *make_scene_pipeline(SceneRendererGPU *r,
         .depth_stencil_state = {
             .enable_depth_test  = true,
             .enable_depth_write = !blendEnable,
-            /* LESS_OR_EQUAL when depthBias is set (blend pass and building pass)
-             * so coplanar signs/decals at the same depth as the opaque wall they
-             * sit on still pass the depth test. */
+            /* LESS_OR_EQUAL when depthBias is set (blend, building, bfBuilding,
+             * wall and bfWall in s_sceneGpuPipelines) so coplanar signs/decals
+             * at the same depth as the opaque wall they sit on still pass the
+             * depth test. */
             .compare_op = depthBias ? SDL_GPU_COMPAREOP_LESS_OR_EQUAL
                                     : SDL_GPU_COMPAREOP_LESS
         }
@@ -259,7 +260,7 @@ static SDL_GPUGraphicsPipeline *make_sign_pipeline(SceneRendererGPU *r,
             .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
         },
         .multisample_state  = { .sample_count = sc },
-        /* Signs drawn last (after opaque, wall, building) so the depth buffer
+        /* Signs are drawn after opaque, wall and building, so the depth buffer
          * already contains all solid geometry.  LESS_OR_EQUAL + large negative
          * bias lets signs that are coplanar with or slightly behind their wall
          * surface still pass the depth test. */
@@ -395,9 +396,9 @@ static SDL_GPUGraphicsPipeline *make_sign_depth_pipeline(SceneRendererGPU *r,
     return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
 }
 
-/* LESS_OR_EQUAL + negative bias + no depth write + CULL_NONE: tree billboard
- * sprites win against walls (similar depth) but still lose to the road
- * (genuinely closer to camera → smaller depth value despite bias). */
+/* LESS_OR_EQUAL + no depth write + CULL_NONE for tree billboard sprites. The
+ * negative depth bias factors are set but enable_depth_bias is not, so no
+ * bias is applied (read from the code, see the file comment). */
 static SDL_GPUGraphicsPipeline *make_tree_pipeline(SceneRendererGPU *r,
                                                     SDL_GPUShader *vert,
                                                     SDL_GPUShader *fragOp,
@@ -962,8 +963,8 @@ typedef struct {
     SDL_GPUCullMode       cullMode;
 } SceneGPUPipelineDesc;
 
-/* Creation order and arguments as the renderer has always used them. The
- * sample count and fill mode come from the build call. */
+/* Creation order (table order within each batch) and arguments of every
+ * pipeline. The sample count and fill mode come from the build call. */
 static const SceneGPUPipelineDesc s_sceneGpuPipelines[] = {
     { "opaque", offsetof(SceneRendererGPU, opaquePipeline), SCENE_GPU_BATCH_SCENE, SCENE_GPU_MAKE_SCENE,
       SCENE_GPU_SHADER_SCENE_VERTEX, SCENE_GPU_SHADER_SCENE_PIXEL, false, false, 0.0f, 0.0f, SDL_GPU_CULLMODE_NONE },

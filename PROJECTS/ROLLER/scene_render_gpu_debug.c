@@ -16,7 +16,7 @@
  * Texture UV map
  *
  * A global key→list map for comparing quad UV/XYZ data between GPU mode and
- * split-screen mode.  Key = SceneTextureHandle (int).  Enable by setting
+ * split-screen mode.  Key = SceneTextureHandle (int).
  * Populated whenever g_bSurfaceLog is true. Call texture_uv_map_dump() to
  * print all collected entries, texture_uv_map_reset() to clear.
  * Only scene_gpu_debug_surface_uv_log records into the map (it carries the most data).
@@ -105,12 +105,12 @@ static void texture_uv_log(const char *type, int surfIdx, int surfaceFlags,
 
 void scene_gpu_debug_surface_uv_log(SceneGPUUVDiag *diag,
                                     const char *type, int texId, int surfIdx, int surfaceFlags,
-                                  bool flipV, bool efV, bool efH,
-                                  bool pair03Left, bool row01Bot,
-                                  float cu0, float cv0, float cv2, float bcross,
-                                  float v0x, float v0y, float v0z,
-                                  float v2x, float v2y, float v2z,
-                                  float sY0, float sY1, float sY2, float sY3)
+                                    bool flipV, bool efV, bool efH,
+                                    bool pair03Left, bool row01Bot,
+                                    float cu0, float cv0, float cv2, float bcross,
+                                    float v0x, float v0y, float v0z,
+                                    float v2x, float v2y, float v2z,
+                                    float sY0, float sY1, float sY2, float sY3)
 {
     if (diag) {
         diag->valid    = true;
@@ -239,7 +239,7 @@ void scene_gpu_debug_quad(SceneRendererGPU *r, const SceneRenderVertex verts[4],
             const float (*M)[3] = r->proj.view;
             int vpW = r->viewportW > 0 ? r->viewportW : 640;
             int vpH = r->viewportH > 0 ? r->viewportH : 400;
-            float ss   = effective_screen_scale(r, vpH);
+            float ss   = scene_gpu_effective_screen_scale(r, vpH);
             float fovX = 2.0f * r->camera.fovScale * r->fovMultiplier * ss / (float)vpW;
             float fovY = 2.0f * r->camera.fovScale * r->fovMultiplier * ss / (float)vpH;
             /* Vertical center correction, matching build_mvp's shift_y exactly:
@@ -285,10 +285,10 @@ void scene_gpu_debug_quad(SceneRendererGPU *r, const SceneRenderVertex verts[4],
                  * behind the near plane. A large quad viewed at an oblique
                  * angle (common during free-look testing) can easily have one
                  * corner behind the camera while the rest -- and the point
-                 * actually being clicked -- are comfortably in front; the old
-                 * all-or-nothing reject silently excluded the whole quad from
-                 * ever being pickable in that case, even though its debug
-                 * label (which only projects the quad's center) kept showing. */
+                 * actually being clicked -- are comfortably in front; an
+                 * all-or-nothing reject would make the whole quad unpickable
+                 * in that case, even though its debug label (which only
+                 * projects the quad's center) keeps showing. */
                 float pnx[4], pny[4], pvZ[4];
                 bool front[4];
                 for (int vi = 0; vi < 4; vi++) {
@@ -302,7 +302,7 @@ void scene_gpu_debug_quad(SceneRendererGPU *r, const SceneRenderVertex verts[4],
                         float vXi  = ddxi*M[0][0] + ddyi*M[1][0] + ddzi*M[2][0];
                         float vYi  = ddxi*M[0][1] + ddyi*M[1][1] + ddzi*M[2][1];
                         /* Clamp to a minimum of 80 before the divide (mirrors the
-                         * same fix applied to s_bcross in compute_uv_pair_z) --
+                         * same clamp for s_bcross in scene_gpu_compute_uv_pair_z) --
                          * a vertex close to the camera but not technically behind
                          * it can still blow up 1/vZi, distorting just that one
                          * corner's screen position (visible as a collapsed edge in

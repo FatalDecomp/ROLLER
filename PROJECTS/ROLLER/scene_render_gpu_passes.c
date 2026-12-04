@@ -13,7 +13,7 @@
 #include <stdbool.h>
 #include <limits.h>
 
-/* Filled by setpal() (see the same declaration in scene_render_gpu.c). */
+/* Filled by setpal() (see the same declaration in scene_render_gpu_textures.c). */
 extern tColor palette[256];
 
 static bool readback_format_supported(SDL_GPUTextureFormat format)
@@ -222,19 +222,6 @@ static void ensure_msaa_textures(SceneRendererGPU *r, int w, int h)
     }
 }
 
-/* Render whatever has been queued (via the normal camera/projection/draw_car/
- * quad_world API, called with a secondary camera already set) into a small
- * dedicated offscreen target instead of the main swapchain, then reset the
- * shared per-frame vertex/draw-command state so the NEXT queued scene (the
- * main view, or another secondary view) starts clean.
- *
- * This is a trimmed-down copy of scene_render_gpu_end_frame's Pass 1: it
- * supports MSAA but has no letterbox present blit or HUD, and signs always
- * use the simple bias-based pipeline (no depth-copy split) -- acceptable
- * simplifications for a small secondary view. Everything else (opaque/wall/
- * building/tree/blend geometry, cars, car shadows, sky) is
- * drawn exactly as the main pass would. */
-
 /* Computes the fog-blended sky/ground clear colour (skyClear, the render
  * target's clear colour) and the sky fragment-uniform colour (skyFColor,
  * passed to the sky pipeline's fogColor uniform) for this frame. Identical
@@ -294,11 +281,11 @@ static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount, bool *out
     }
     /* cycle=true: this transfer buffer is reused for every secondary view
      * flushed within the same frame (2-player: once per player, both
-     * sharing one not-yet-submitted command buffer). cycle=false let a
-     * later view's write clobber an earlier view's source bytes before
-     * the GPU had actually consumed the earlier copy, so the earlier
-     * view's sky quad rendered with the later view's polygon data.
-     * Matches the scene vertex upload, which already cycles correctly. */
+     * sharing one not-yet-submitted command buffer). With cycle=false a
+     * later view's write can clobber an earlier view's source bytes before
+     * the GPU has consumed the earlier copy, so the earlier view's sky
+     * quad renders with the later view's polygon data. Matches the scene
+     * vertex upload, which cycles too. */
     SceneGPUVertex *gvMapped = SDL_MapGPUTransferBuffer(r->device, r->skyVertXfer, true);
     if (!gvMapped) return false;
     memcpy(gvMapped, gv, (size_t)gi * sizeof(SceneGPUVertex));
@@ -317,14 +304,6 @@ static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount, bool *out
     return true;
 }
 
-/* Draws every queued command of the given kind from r->drawCmds. Identical
- * logic previously duplicated as the SEC_DRAW_CMD macro (in
- * scene_render_gpu_flush_secondary_view) and the DRAW_CMD macro (in
- * scene_render_gpu_end_frame) -- both bodies were byte-identical, just
- * renamed to avoid a redefinition conflict since both were #define'd at
- * file scope. tsb is reused/mutated by the caller between calls (its
- * .sampler/.texture fields get overwritten here), matching how both
- * original macros used it. */
 /* BLEND relies on its queued order for correct back-to-front alpha
  * compositing. Every
  * other kind is opaque and depth tested, so it is reordered by texture. That
@@ -370,10 +349,9 @@ static int compare_draw_order(const void *pa, const void *pb)
  * textureSortKey and forceNearest within reorderable kinds, then by queue
  * index) so that draw_cmd_kind's per-kind scan
  * encounters same-texture commands adjacently far more often -- track tiles
- * vary constantly chunk-to-chunk in queue order, which is what limited the
- * existing same-texture/mvp queue-time batching in
- * scene_render_gpu_quad_world_legacy to only ever merging consecutively-
- * queued polygons. Sorts metadata only (lightweight indices into
+ * vary constantly chunk-to-chunk in queue order, and the same-texture
+ * queue-time batching in scene_render_gpu_quad_world_legacy only merges
+ * consecutively-queued polygons. Sorts metadata only (lightweight indices into
  * r->drawCmds), never touches the underlying vertex data, so this is safe
  * regardless of how large r->drawCmds is. order must have room for at least
  * r->drawCmdCount ints. */
@@ -388,12 +366,12 @@ static void build_draw_order(SceneRendererGPU *r, int *order)
  * build_draw_order), so that runs of same-(kind,texture,forceNearest)
  * commands -- already grouped in `order` for reduced sampler rebinds -- also
  * become vertex-CONTIGUOUS, and merges them into one draw command each while
- * repacking. Sorting alone only reduced rebinds (draw_cmd_kind still gave
- * every command its own SDL_DrawGPUPrimitives call, since two commands that
- * happen to share a texture are essentially never vertex-adjacent already:
+ * repacking. Sorting alone only reduces rebinds (draw_cmd_kind would still
+ * give every command its own SDL_DrawGPUPrimitives call, since two commands
+ * that happen to share a texture are essentially never vertex-adjacent:
  * the render queue is Z-sorted, not texture-grouped, so anything not merged
  * at queue time by scene_render_gpu_quad_world_legacy stays scattered
- * throughout the buffer). This closes that gap by actually moving the data.
+ * throughout the buffer). Moving the data closes that gap.
  *
  * MUST run before the vertex buffer is uploaded to the GPU this frame (the
  * upload just copies r->vertices as-is) -- callers call this immediately
@@ -448,12 +426,16 @@ static void repack_draw_order(SceneRendererGPU *r, int *order)
     for (int i = 0; i < outCmd; i++) order[i] = i;
 }
 
-/* tsb2: optional second fragment sampler slot (e.g. the sign depth-copy
+/* Draws every queued command of the given kind from r->drawCmds; used by both
+ * scene_render_gpu_flush_secondary_view and scene_render_gpu_end_frame. tsb
+ * is reused/mutated by the caller between calls (its .sampler/.texture fields
+ * get overwritten here).
+ *
+ * tsb2: optional second fragment sampler slot (e.g. the sign depth-copy
  * pass's depth-copy texture, bound at slot 1) -- pass NULL for the common
  * single-texture case. When non-NULL, tsb2's contents are assumed constant
  * across the whole call (the caller sets it once beforehand) since only
- * slot 0 (tsb) varies per draw command; this matches how the sign
- * depth-copy pass already used a fixed slot-1 binding. */
+ * slot 0 (tsb) varies per draw command. */
 static void draw_cmd_kind(SceneRendererGPU *r, SDL_GPURenderPass *rp,
                           SDL_GPUTextureSamplerBinding *tsb,
                           SDL_GPUTextureSamplerBinding *tsb2,
@@ -468,11 +450,9 @@ static void draw_cmd_kind(SceneRendererGPU *r, SDL_GPURenderPass *rp,
      * sampler binding whose vertex ranges are physically CONTIGUOUS in the
      * vertex buffer (this command starts exactly where the accumulated
      * batch ends) get issued as ONE SDL_DrawGPUPrimitives call instead of
-     * two. Sorting by texture (compare_draw_order) only reduced sampler
-     * rebinds before this -- it didn't by itself reduce draw-call count,
-     * since every command still kept its own draw call regardless of order.
-     * Contiguity is common here because scene_render_gpu_quad_world_legacy
-     * already merges same-texture quads queued back-to-back into one
+     * two. Sorting by texture (compare_draw_order) alone only reduces
+     * sampler rebinds, not the draw-call count. Contiguity is common here
+     * because scene_render_gpu_quad_world_legacy already merges same-texture quads queued back-to-back into one
      * command; sorting can then place several of THOSE already-merged,
      * texture-grouped commands next to each other too when they happen to
      * have been queued in a run.
@@ -552,9 +532,22 @@ static void discard_secondary_view(SceneRendererGPU *r, int savedTexParticleVert
     r->groundColorIdx = -1;
 }
 
+/* Render whatever has been queued (via the normal camera/projection/draw_car/
+ * quad_world API, called with a secondary camera already set) into a small
+ * dedicated offscreen target instead of the main swapchain, then reset the
+ * shared per-frame vertex/draw-command state so the NEXT queued scene (the
+ * main view, or another secondary view) starts clean.
+ *
+ * This is a trimmed-down copy of scene_render_gpu_end_frame's Pass 1: it
+ * supports MSAA but has no letterbox present blit or HUD, and signs always
+ * use the simple bias-based pipeline (no depth-copy split) -- acceptable
+ * simplifications for a small secondary view. Everything else (opaque/wall/
+ * building/tree/blend geometry, cars, car shadows, sky) is drawn with the
+ * same pipelines as the main pass; the order differs in that the signs are
+ * drawn before the cars here, not last, and flat particles are not drawn. */
 SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int slot, int texW, int texH)
 {
-      if (!r || !r->cmdBuf) return NULL;
+    if (!r || !r->cmdBuf) return NULL;
     if (slot < 0 || slot >= SCENE_GPU_MAX_SECONDARY_VIEWS) return NULL;
     if (texW < 1) texW = 1;
     if (texH < 1) texH = 1;
@@ -644,19 +637,17 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
      * game_render_quad_screen queues real smoke (DisplayCarSmoke) and spray/
      * firework particles (func2.c draw_smoke) into the same texParticle arrays
      * used for the composite quad (see the comment above savedTexParticleVertCount).
-     * They're NOT drawn by the trimmed SEC_DRAW_CMD pass above, and were
-     * previously never drawn at all in a secondary view -- they'd survive the
-     * discard/restore below and get deferred all the way to the shared main
-     * end_frame pass, which targets the FULL screen, so their NDC coordinates
-     * (computed against THIS view's own half-height winw/winh at queue time)
-     * ended up wildly mis-scaled/positioned there. Fix: draw this view's own
-     * newly-queued ranges (from the saved snapshot to the current count) here,
-     * inside this view's own render pass -- the scaled target still covers
-     * the same full NDC range, and the same depth buffer the rest of this
-     * view's 3D geometry uses, so smoke correctly occludes behind scene
-     * geometry like it does in single-player. Do NOT touch
-     * anything before the snapshot (an earlier secondary view's still-pending
-     * composite quad). */
+     * They're NOT drawn by the trimmed draw_cmd_kind pass below. Left alone,
+     * they would survive the discard/restore below and be drawn by the shared
+     * main end_frame pass, which targets the FULL screen, so their NDC
+     * coordinates (computed against THIS view's own half-height winw/winh at
+     * queue time) would be wildly mis-scaled/positioned there. So this view's
+     * own newly-queued ranges (from the saved snapshot to the current count)
+     * are drawn here, inside this view's own render pass -- the scaled target
+     * still covers the same full NDC range, and the same depth buffer the rest
+     * of this view's 3D geometry uses, so smoke correctly occludes behind scene
+     * geometry like it does in single-player. Do NOT touch anything before the
+     * snapshot (an earlier secondary view's still-pending composite quad). */
     int secOwnTexRangeStart  = savedTexParticleRangeCount;
     bool drawSecTexParticles = (r->texParticleRangeCount > secOwnTexRangeStart
                                 && r->texParticlePipeline && r->texParticleVerts
@@ -687,19 +678,17 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
      * shadow screen-quad, and possibly other sources not yet identified --
      * game_render_quad_screen's TEXTURE_HANDLE_INVALID -> scene_render_gpu_
      * screen_quad_flat path has no per-source tag to filter on) are
-     * intentionally NOT drawn in this secondary-view pass. Two attempts so
-     * far both produced a stray black bar artifact:
+     * intentionally NOT drawn in this secondary-view pass. Both of these
+     * produce a stray black bar artifact:
      *   1. Drawing all flat particles unconditionally.
-     *   2. Filtering to opaque-only (alpha>=0.99), assuming the bar was
-     *      car.c's transparent (alpha=0.5) legacy shadow quad -- it wasn't
-     *      only that; something else opaque (visible only for certain cars,
-     *      e.g. present for "Snake" but not "Player 2" in one test) also
-     *      produces a full-width bar, still un-identified.
-     * Needs a live-debugger investigation (dump each quad's screen-space
-     * source/coordinates before assuming a fix) rather than another blind
-     * attempt. Discarding both for now (unlike texParticles above, flat
-     * particles have no known-safe path drawn already, so there's no
-     * working precedent to extend). */
+     *   2. Filtering to opaque-only (alpha>=0.99): car.c's transparent
+     *      (alpha=0.5) legacy shadow quad is not the only source; something
+     *      else opaque (visible only for certain cars) also produces a
+     *      full-width bar, still un-identified.
+     * Drawing them here needs that source identified first (dump each
+     * quad's screen-space source/coordinates in a debugger). Unlike
+     * texParticles above, flat particles have no known-safe path drawn
+     * here, so all of them are discarded. */
     r->particleVertCount = 0;
 
     /* ---- Clear colour (same logic as the main pass) ---- */
@@ -750,7 +739,7 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     SDL_SetGPUViewport(rp, &vp);
 
     if (drawSky) {
-        SDL_GPUTexture *gTex = get_flat_color_texture(r, r->groundColorIdx);
+        SDL_GPUTexture *gTex = scene_gpu_get_flat_color_texture(r, r->groundColorIdx);
         if (gTex) {
             SDL_BindGPUGraphicsPipeline(rp, r->skyPipeline);
             float identMVP[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -1138,7 +1127,7 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
             r->hudMapWaitNs = SDL_GetTicksNS() - tHudMapStart;
             if (mapped) {
                 Uint64 tHudConvertStart = SDL_GetTicksNS();
-                indexed_to_rgba(r->hudSrcBuf, palette, mapped, hw * hh);
+                scene_gpu_indexed_to_rgba(r->hudSrcBuf, palette, mapped, hw * hh);
                 r->hudConvertNs = SDL_GetTicksNS() - tHudConvertStart;
 
                 SDL_UnmapGPUTransferBuffer(r->device, r->hudXfer);
@@ -1303,7 +1292,7 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
      * renders on top of it.  skyPipeline has depth test/write disabled.
      * Fog overdrive (huge density) collapses the fog lerp to 1 → pure skyFColor. */
     if (drawSky) {
-        SDL_GPUTexture *gTex = get_flat_color_texture(r, r->groundColorIdx);
+        SDL_GPUTexture *gTex = scene_gpu_get_flat_color_texture(r, r->groundColorIdx);
         if (gTex) {
             SDL_BindGPUGraphicsPipeline(rp, r->skyPipeline);
             float identMVP[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -1356,10 +1345,12 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
     scene_render_gpu_build_vp(r, viewVP);
     SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
 
-    /* Draw order: OPAQUE → WALL → BUILDING → car shadows → CARS → TREE →
-     * TRACK_DARKEN → BLEND → PARTICLES → SIGN (last, in its own post-copy pass).
+    /* Draw order: OPAQUE → WALL → BF_WALL → BUILDING → BF_BUILDING → car shadows →
+     * CARS → TREE → TRACK_DARKEN → BLEND → PARTICLES → SIGN (last, in its own
+     * post-copy pass without MSAA).
      * Opaque and wall establish the depth buffer for solid track geometry.
-     * Building polygons follow (LESS_OR_EQUAL + small bias for coplanar decals).
+     * Building polygons follow (LESS_OR_EQUAL; BF_BUILDING adds a depth bias for
+     * coplanar decals).
      * Everything else that needs to test against real scene depth (car
      * shadows, cars, trees, track-darken, translucent blend, particles) draws next,
      * all still inside this one continuous render pass -- see #258 below for
@@ -1483,18 +1474,15 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
 
     /* Sign rendering, last of all: non-MSAA uses a depth-copy pass split so signs
      * behind canyon walls are correctly hidden without z-fighting their own host
-     * wall; MSAA falls back to the old bias-based pipeline. This used to run right
-     * after BUILDING, with cars/trees/blend/particles drawn afterward in the same
-     * post-copy pass -- that caused issue #258 (cars rendering through narrow
-     * walls, single-player only): something about resuming a render pass on the
-     * same depth-stencil texture across an End/Copy/Begin boundary didn't reliably
-     * preserve real depth values for whatever drew after it. Moving signs to be
-     * the LAST thing drawn means every other kind (including cars) now stays
-     * entirely within the one continuous Pass A render pass, never crossing that
-     * boundary at all -- only the sign draws themselves, which don't write depth
-     * and only ever read the snapshot, are downstream of it. As a bonus, the
-     * snapshot now also includes cars/trees/blend, so signs occlude correctly
-     * against them too, not just walls/buildings. */
+     * wall; MSAA uses the bias-based pipeline. The split must stay after every
+     * other kind (issue #258, cars rendering through narrow walls, single-player
+     * only): resuming a render pass on the same depth-stencil texture across an
+     * End/Copy/Begin boundary does not reliably preserve real depth values for
+     * whatever draws after it. With signs last, every other kind (including cars)
+     * stays entirely within the one continuous Pass A render pass, and only the
+     * sign draws, which don't write depth and only read the snapshot, are
+     * downstream of the boundary. The snapshot also includes cars/trees/blend, so
+     * signs occlude correctly against them too, not just walls/buildings. */
     if (!useMSAA && r->signDepthPipeline && r->signBkDepthPipeline && r->signDepthCopyTex) {
         /* End Pass A, snapshot depth, begin Pass B. */
         SDL_EndGPURenderPass(rp);
@@ -1534,9 +1522,7 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         /* Each sign draw binds slot 0 (scene tex, varies per command) + slot 1
          * (depth copy, constant for the whole pass). Slot 1 is set once here;
          * draw_cmd_kind takes care of slot 0 (including skipping redundant
-         * rebinds) and now also benefits from the same sorted draw order as
-         * every other kind, instead of the raw unsorted queue order this
-         * used before. */
+         * rebinds), in the same sorted draw order as every other kind. */
         SDL_GPUTextureSamplerBinding signTsbSlot0 = {0};
         SDL_GPUTextureSamplerBinding signTsbSlot1 = {
             .texture = r->signDepthCopyTex,
