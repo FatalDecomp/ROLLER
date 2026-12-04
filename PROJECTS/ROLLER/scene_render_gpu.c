@@ -107,10 +107,6 @@ typedef struct {
     SDL_GPUTexture *tileTextures[SCENE_GPU_MAX_TILES_PER_SLOT];
     /* pairTextures[n] = [tile n | tile n+1]; NULL when n is the last tile. */
     SDL_GPUTexture *pairTextures[SCENE_GPU_MAX_TILES_PER_SLOT];
-    /* particleTileTextures: white-patched variant where palette index 0 maps to opaque white
-     * (only populated for tex_idx 18 / cargen); used by the screen-space particle path so that
-     * smoke/fire quads receive the correct vertex-colour tint via (texture × vertex_colour). */
-    SDL_GPUTexture *particleTileTextures[SCENE_GPU_MAX_TILES_PER_SLOT];
     int             numTiles;
     int             tileSize;   /* 32 for SVGA, 64 for VGA */
     int             tilesPerRow;
@@ -120,7 +116,8 @@ typedef struct {
     /* Persistent copy of the full converted atlas (RGBA, tightly packed,
      * atlasWidth*atlasHeight*4 bytes) -- kept alive for on-demand PNG export
      * of whatever tile/pair is currently picked (see g_bSaveTexOnPick).
-     * Owned by this slot; freed in scene_render_gpu_free_texture. */
+     * Owned by this slot; freed in scene_render_gpu_free_texture and
+     * scene_render_gpu_destroy. */
     uint8          *atlasRgbaCopy;
     int             atlasWidth;
     int             atlasHeight;
@@ -135,8 +132,38 @@ static void save_picked_texture_png(const SceneGPUTextureSlot *slot, int surfIdx
  * -------------------------------------------------------------------------- */
 typedef enum { SCENE_GPU_DRAW_OPAQUE = 0, SCENE_GPU_DRAW_BLEND, SCENE_GPU_DRAW_BUILDING, SCENE_GPU_DRAW_BF_BUILDING, SCENE_GPU_DRAW_SIGN, SCENE_GPU_DRAW_SIGN_BK, SCENE_GPU_DRAW_TREE, SCENE_GPU_DRAW_WALL, SCENE_GPU_DRAW_BF_WALL, SCENE_GPU_DRAW_SHADOW, SCENE_GPU_DRAW_TRACK_DARKEN } SceneGPUDrawKind;
 
+/* Sort key that names a draw command's texture by its source and the game's
+ * own numbers, so it is the same on every launch (the SDL_GPUTexture pointer
+ * is not). Layout: source in bits 16-23, owner in bits 8-15, index in bits
+ * 0-7. Each texture a world quad can use has exactly one key and each key one
+ * texture, so grouping by key groups by texture. */
+typedef enum {
+    SCENE_GPU_TEX_KEY_TILE  = 1, /* owner: texture bank, index: tile number */
+    SCENE_GPU_TEX_KEY_PAIR  = 2, /* owner: texture bank, index: first tile of the pair */
+    SCENE_GPU_TEX_KEY_SHADE = 3, /* owner: 0, index: shade level */
+    SCENE_GPU_TEX_KEY_FLAT  = 4, /* owner: 0, index: palette colour index */
+} SceneGPUTextureKeySource;
+
+static uint32_t scene_gpu_texture_sort_key(SceneGPUTextureKeySource source, int owner, int index)
+{
+    return ((uint32_t)source << 16) | ((uint32_t)(owner & 0xFF) << 8) | (uint32_t)(index & 0xFF);
+}
+
+/* Owner number of a texture bank in the sort key: the game's texture number
+ * (tex_idx, for example 0 track, 1-16 car textures, 17 buildings, 18 cargen)
+ * when it is in the 0-31 range, where scene_render_gpu_load_texture keeps at
+ * most one loaded bank per number (it frees the old bank first). Any other
+ * tex_idx falls back to 32 plus the slot index, which is unique but depends
+ * on the load order. */
+static int scene_gpu_texture_bank_sort_owner(const SceneGPUTextureSlot *slot, int slotIdx)
+{
+    if (slot->tex_idx >= 0 && slot->tex_idx < 32) return slot->tex_idx;
+    return 32 + slotIdx;
+}
+
 typedef struct {
     SDL_GPUTexture  *texture;
+    uint32_t         textureSortKey; /* scene_gpu_texture_sort_key of texture */
     int              vertexStart;
     int              vertexCount;
     SceneGPUDrawKind kind;
@@ -151,6 +178,19 @@ typedef struct {
     int             idxCount;
     float           mvp[16];
 } SceneGPUCarDrawCmd;
+
+/* Queue requests rejected because a fixed capacity was full. Each field
+ * counts rejected calls (one world quad, car draw or screen quad each), not
+ * vertices. Incremented only on the rejecting branch. */
+typedef struct {
+    int worldQuadsVertexLimit;       /* SCENE_GPU_MAX_VERTICES */
+    int worldQuadsDrawCmdLimit;      /* SCENE_GPU_MAX_DRAW_CMDS */
+    int carDraws;                    /* SCENE_GPU_MAX_CAR_DRAWS (carDraws[]) */
+    int carShadowDraws;              /* SCENE_GPU_MAX_CAR_DRAWS (carShadowDraws[]) */
+    int flatParticleQuads;           /* SCENE_GPU_MAX_PARTICLE_VERTS (particleVerts) */
+    int texParticleQuadsVertexLimit; /* SCENE_GPU_MAX_PARTICLE_VERTS (texParticleVerts) */
+    int texParticleQuadsRangeLimit;  /* SCENE_GPU_MAX_TEX_RANGES */
+} SceneGPUCapacityDrops;
 
 /* --------------------------------------------------------------------------
  * Main renderer struct
@@ -169,7 +209,7 @@ struct SceneRendererGPU {
     SDL_GPUGraphicsPipeline *signBkPipeline;        /* same + CULL_NONE: gen BK BF sign content (MSAA fallback) */
     SDL_GPUGraphicsPipeline *signDepthPipeline;     /* COMPARE_ALWAYS + no depth write + CULL_BACK + depth-check shader */
     SDL_GPUGraphicsPipeline *signBkDepthPipeline;   /* same + CULL_NONE */
-    SDL_GPUGraphicsPipeline *treePipeline;          /* COMPARE_ALWAYS + no depth write + CULL_NONE: tree billboards always visible */
+    SDL_GPUGraphicsPipeline *treePipeline;          /* LESS_OR_EQUAL + no depth write + CULL_NONE: tree billboards (bias factors set, bias not enabled) */
     SDL_GPUGraphicsPipeline *wallPipeline;     /* sfBl + LESS_OR_EQUAL; for TEXTURE_PAIR surfaces */
     SDL_GPUGraphicsPipeline *bfWallPipeline;  /* like wallPipeline + small depth bias; for TEXTURE_PAIR|FLIP_BACKFACE surfaces coplanar with adjacent walls */
     SDL_GPUGraphicsPipeline *shadowPipeline;   /* blend + LESS_OR_EQUAL + no depth write + large bias; for car shadow quads coplanar with road */
@@ -184,7 +224,7 @@ struct SceneRendererGPU {
     SDL_GPUGraphicsPipeline *trackDarkenBorderPipeline; /* optional compatibility shader: same multiply pipeline,
                                                          * but squares the source factor along quad-local edges. */
     SDL_GPUSampler          *sampler;
-    SDL_GPUSampler          *samplerNearest; /* always-nearest, used for cloud quads */
+    SDL_GPUSampler          *samplerNearest; /* always-nearest, mip 0 only: clouds, sky, sign depth copy, HUD */
 
     SDL_GPUTexture *depthTex;
     SDL_GPUTexture *signDepthCopyTex; /* depth snapshot taken after BUILDING, before SIGN; sampled by sign depth-check shader */
@@ -222,6 +262,17 @@ struct SceneRendererGPU {
      * merging vertex-contiguous same-texture commands in draw_cmd_kind. */
     int              gpuDrawCallsThisFrame;
     int              gpuBindsThisFrame;
+    /* Capacity drops in the current frame, reset by begin_frame. Secondary
+     * views queue into the same arrays between begin_frame and end_frame,
+     * so their drops count in this frame too. */
+    SceneGPUCapacityDrops capacityDrops;
+    /* True after a frame with drops was logged; cleared by a frame without
+     * drops, so the log line is printed once per run of dropping frames. */
+    bool             capacityDropLogged;
+    /* Render Stats log only: drops summed over the frames since the last
+     * RENDER DROPS line, and how many of those frames had drops. */
+    SceneGPUCapacityDrops capacityDropsStatsWindow;
+    int              capacityDropFramesStatsWindow;
 
     /* CPU frame-time breakdown (SDL_GetTicksNS deltas, nanoseconds), reset/
      * filled once per frame. queueNs covers everything between begin_frame
@@ -283,6 +334,18 @@ struct SceneRendererGPU {
 
     /* ---- Per-frame SDL3 state ---- */
     SDL_GPUCommandBuffer *cmdBuf;
+    /* True while SDL_AcquireGPUCommandBuffer keeps failing in begin_frame;
+     * the failure is logged only when this goes from false to true. */
+    bool                  cmdBufAcquireFailed;
+    /* GPU frame failures (render target creation, pass begin): set when any
+     * happened in the current frame (reset by begin_frame); the log line is
+     * printed only for the first frame of a run of failing frames
+     * (gpuFrameFailureLogged is cleared by a frame without failures). */
+    bool                  gpuFrameFailedThisFrame;
+    bool                  gpuFrameFailureLogged;
+    /* True after rebuild_sampler failed to create a sampler (the old one is
+     * kept); the failure is logged only when this goes from false to true. */
+    bool                  samplerRebuildFailed;
     SDL_GPUTexture       *swapchainTex;
     SDL_GPUTransferBuffer *readbackXfer;
     Uint32                 readbackCapacity;
@@ -376,6 +439,14 @@ struct SceneRendererGPU {
     SDL_GPUTexture     *msaaDepthTex;
     int                 msaaW, msaaH;
     SDL_GPUSampleCount  msaaSampleCount; /* SDL_GPU_SAMPLECOUNT_1 = disabled */
+    /* Last level passed to scene_render_gpu_set_msaa, before the support
+     * clamp; only used to log a clamp once per new request. */
+    SDL_GPUSampleCount  msaaRequestedCount;
+    /* Set when a frame or secondary view found MSAA on but its multisample
+     * targets missing (texture creation failed) and skipped its draws;
+     * scene_render_gpu_begin_frame then drops the renderer to 1x. Cleared by
+     * every applied scene_render_gpu_set_msaa change. */
+    bool                msaaFallbackPending;
 
     int   textureFilter;   /* 0=nearest, 1=bilinear, 2=anisotropic */
     bool  trilinear;       /* true = LINEAR mipmap mode; textures always have full mip chain */
@@ -415,7 +486,7 @@ struct SceneRendererGPU {
     SDL_GPUTransferBuffer   *particleVertXfer;
     SceneGPUParticleVertex  *particleVerts;  /* CPU-side accumulation buffer */
     int                      particleVertCount;
-    float                    particleNdcZ;   /* depth for next screen_quad_flat call */
+    float                    particleNdcZ;   /* depth for the next screen_quad_* call only */
     float                    particleNdcZv[4]; /* per-vertex depth override (v0..v3) */
     bool                     useParticleNdcZv; /* true = use particleNdcZv instead of particleNdcZ */
 
@@ -505,10 +576,17 @@ static void copy_readback_to_rgba(uint8 *pbyDst, Uint32 uiDstPitch,
     }
 }
 
+/* Mip levels for a w x h texture, counted down the SHORTER side, so the
+ * smallest level of a non-square texture is, for example, 2x1 for 128x64
+ * rather than 1x1. SDL 3.2.22's Vulkan SDL_GenerateMipmapsForGPUTexture sizes
+ * each blit as (width >> level) x (height >> level) without clamping to 1, so
+ * a level where the shorter side would reach 0 is never written and holds
+ * stale GPU memory (confirmed in the SDL source; the D3D12 path clamps). Equal
+ * to the full chain for square textures. */
 static Uint32 mip_level_count(int w, int h)
 {
     Uint32 n = 1;
-    Uint32 d = (Uint32)(w > h ? w : h);
+    Uint32 d = (Uint32)(w < h ? w : h);
     while (d > 1) { d >>= 1; n++; }
     return n;
 }
@@ -622,14 +700,37 @@ SDL_GPUBuffer *scene_render_gpu_upload_buffer(SDL_GPUDevice *dev, SDL_GPUBufferU
 }
 
 
-static void ensure_depth_texture(SceneRendererGPU *r, int w, int h)
+/* Records a GPU failure in the current frame and logs it once per run of
+ * failing frames (see gpuFrameFailureLogged). `what` names the failed call,
+ * `effect` what the renderer does instead. */
+static void note_gpu_frame_failure(SceneRendererGPU *r, const char *what, const char *effect)
+{
+    r->gpuFrameFailedThisFrame = true;
+    if (r->gpuFrameFailureLogged) return;
+    r->gpuFrameFailureLogged = true;
+    SDL_Log("scene_render_gpu: %s failed (%s); %s", what, SDL_GetError(), effect);
+}
+
+/* Returns false when depthTex could not be created. The size is stored only
+ * after depthTex was created, so a failed depthTex is retried on the next
+ * call. signDepthCopyTex is optional: when its creation fails it stays NULL
+ * until the next size change (no per-frame retry, so a device that cannot
+ * create it does not rebuild depthTex every frame), and end_frame then uses
+ * the bias sign pipelines instead of the depth-copy split. */
+static bool ensure_depth_texture(SceneRendererGPU *r, int w, int h)
 {
     if (r->depthTex && r->depthTexW == w && r->depthTexH == h)
-        return;
-    if (r->depthTex)
+        return true;
+    if (r->depthTex) {
         SDL_ReleaseGPUTexture(r->device, r->depthTex);
-    if (r->signDepthCopyTex)
+        r->depthTex = NULL;
+    }
+    if (r->signDepthCopyTex) {
         SDL_ReleaseGPUTexture(r->device, r->signDepthCopyTex);
+        r->signDepthCopyTex = NULL;
+    }
+    r->depthTexW = 0;
+    r->depthTexH = 0;
     SDL_GPUTextureCreateInfo ti = {
         .type = SDL_GPU_TEXTURETYPE_2D,
         .format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
@@ -638,13 +739,19 @@ static void ensure_depth_texture(SceneRendererGPU *r, int w, int h)
         .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
     };
     r->depthTex  = SDL_CreateGPUTexture(r->device, &ti);
+    if (!r->depthTex)
+        return false;
+    r->depthTexW = w;
+    r->depthTexH = h;
     /* Depth snapshot used by the sign depth-check shader; same format as depthTex
      * for copy compatibility.  DEPTH_STENCIL_TARGET enables use as copy destination;
      * SAMPLER lets the shader Load() from it. */
     ti.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
     r->signDepthCopyTex = SDL_CreateGPUTexture(r->device, &ti);
-    r->depthTexW = w;
-    r->depthTexH = h;
+    if (!r->signDepthCopyTex)
+        SDL_Log("scene_render_gpu: sign depth copy texture creation failed (%s); "
+                "signs use the bias pipelines at %dx%d", SDL_GetError(), w, h);
+    return true;
 }
 
 static void ensure_offscreen_texture(SceneRendererGPU *r, int w, int h)
@@ -669,12 +776,16 @@ static void ensure_secondary_textures(SceneRendererGPU *r, int slot, int w, int 
 {
     /* MSAA intermediate target, checked/rebuilt independently of the resolve
      * target below (its own w/h tracking) since an MSAA level change with no
-     * resize must still trigger a rebuild -- see the struct comment. */
+     * resize must still trigger a rebuild -- see the struct comment. Each
+     * pair's size is stored only when both of its textures were created, so
+     * a failed creation is retried on the next call; the caller checks the
+     * texture pointers. */
     SDL_GPUSampleCount sc = r->msaaSampleCount;
-    if (!(r->secondaryMsaaColorTex[slot] && r->secondaryMsaaW[slot] == w && r->secondaryMsaaH[slot] == h)) {
+    if (!(r->secondaryMsaaColorTex[slot] && r->secondaryMsaaDepthTex[slot]
+          && r->secondaryMsaaW[slot] == w && r->secondaryMsaaH[slot] == h)) {
         if (r->secondaryMsaaColorTex[slot]) { SDL_ReleaseGPUTexture(r->device, r->secondaryMsaaColorTex[slot]); r->secondaryMsaaColorTex[slot] = NULL; }
         if (r->secondaryMsaaDepthTex[slot]) { SDL_ReleaseGPUTexture(r->device, r->secondaryMsaaDepthTex[slot]); r->secondaryMsaaDepthTex[slot] = NULL; }
-        r->secondaryMsaaW[slot] = w; r->secondaryMsaaH[slot] = h;
+        r->secondaryMsaaW[slot] = 0; r->secondaryMsaaH[slot] = 0;
         if (sc > SDL_GPU_SAMPLECOUNT_1) {
             SDL_GPUTextureCreateInfo mci = {
                 .type = SDL_GPU_TEXTURETYPE_2D,
@@ -694,13 +805,19 @@ static void ensure_secondary_textures(SceneRendererGPU *r, int slot, int w, int 
                 .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
             };
             r->secondaryMsaaDepthTex[slot] = SDL_CreateGPUTexture(r->device, &mdi);
+            if (r->secondaryMsaaColorTex[slot] && r->secondaryMsaaDepthTex[slot]) {
+                r->secondaryMsaaW[slot] = w; r->secondaryMsaaH[slot] = h;
+            }
         }
     }
 
-    if (r->secondaryColorTex[slot] && r->secondaryTexW[slot] == w && r->secondaryTexH[slot] == h)
+    if (r->secondaryColorTex[slot] && r->secondaryDepthTex[slot]
+            && r->secondaryTexW[slot] == w && r->secondaryTexH[slot] == h)
         return;
-    if (r->secondaryColorTex[slot]) SDL_ReleaseGPUTexture(r->device, r->secondaryColorTex[slot]);
-    if (r->secondaryDepthTex[slot]) SDL_ReleaseGPUTexture(r->device, r->secondaryDepthTex[slot]);
+    if (r->secondaryColorTex[slot]) { SDL_ReleaseGPUTexture(r->device, r->secondaryColorTex[slot]); r->secondaryColorTex[slot] = NULL; }
+    if (r->secondaryDepthTex[slot]) { SDL_ReleaseGPUTexture(r->device, r->secondaryDepthTex[slot]); r->secondaryDepthTex[slot] = NULL; }
+    r->secondaryTexW[slot] = 0;
+    r->secondaryTexH[slot] = 0;
     SDL_GPUTextureCreateInfo ci = {
         .type   = SDL_GPU_TEXTURETYPE_2D,
         .format = r->colorTargetFormat,
@@ -717,8 +834,10 @@ static void ensure_secondary_textures(SceneRendererGPU *r, int slot, int w, int 
         .usage  = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
     };
     r->secondaryDepthTex[slot] = SDL_CreateGPUTexture(r->device, &di);
-    r->secondaryTexW[slot] = w;
-    r->secondaryTexH[slot] = h;
+    if (r->secondaryColorTex[slot] && r->secondaryDepthTex[slot]) {
+        r->secondaryTexW[slot] = w;
+        r->secondaryTexH[slot] = h;
+    }
 }
 
 static SDL_GPUSampleCount level_to_sample_count(int level)
@@ -729,13 +848,28 @@ static SDL_GPUSampleCount level_to_sample_count(int level)
     return SDL_GPU_SAMPLECOUNT_1;
 }
 
+/* Highest sample count <= sc that the device supports for both formats every
+ * MSAA target pair uses: the colour target format and D32_FLOAT depth
+ * (ensure_msaa_textures, ensure_secondary_textures). SAMPLECOUNT_1 needs no
+ * query. The SDL_GPUSampleCount values 1x..8x are consecutive (0..3). */
+static SDL_GPUSampleCount clamp_supported_sample_count(SceneRendererGPU *r, SDL_GPUSampleCount sc)
+{
+    while (sc > SDL_GPU_SAMPLECOUNT_1
+           && !(SDL_GPUTextureSupportsSampleCount(r->device, r->colorTargetFormat, sc)
+                && SDL_GPUTextureSupportsSampleCount(r->device, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, sc)))
+        sc = (SDL_GPUSampleCount)((int)sc - 1);
+    return sc;
+}
+
 static void ensure_msaa_textures(SceneRendererGPU *r, int w, int h)
 {
     SDL_GPUSampleCount sc = r->msaaSampleCount;
-    if (r->msaaTex && r->msaaW == w && r->msaaH == h) return;
+    if (r->msaaTex && r->msaaDepthTex && r->msaaW == w && r->msaaH == h) return;
     if (r->msaaTex)      { SDL_ReleaseGPUTexture(r->device, r->msaaTex);      r->msaaTex      = NULL; }
     if (r->msaaDepthTex) { SDL_ReleaseGPUTexture(r->device, r->msaaDepthTex); r->msaaDepthTex = NULL; }
-    r->msaaW = w; r->msaaH = h;
+    /* The size is stored only when both targets were created, so a failed
+     * creation is retried on the next call; the caller checks the pointers. */
+    r->msaaW = 0; r->msaaH = 0;
     if (sc <= SDL_GPU_SAMPLECOUNT_1) return;
     SDL_GPUTextureCreateInfo ci = {
         .type = SDL_GPU_TEXTURETYPE_2D,
@@ -755,6 +889,9 @@ static void ensure_msaa_textures(SceneRendererGPU *r, int w, int h)
         .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET
     };
     r->msaaDepthTex = SDL_CreateGPUTexture(r->device, &di);
+    if (r->msaaTex && r->msaaDepthTex) {
+        r->msaaW = w; r->msaaH = h;
+    }
 }
 
 static SDL_GPUTexture *get_flat_color_texture(SceneRendererGPU *r, int colorIdx)
@@ -1495,8 +1632,8 @@ static SDL_GPUGraphicsPipeline *make_car_shadow_pipeline(SceneRendererGPU *r,
             .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
         },
         .multisample_state = { .sample_count = sc },
-        /* Drawn after car body: car-written depth blocks shadow on car surface.
-         * No depth write: preserve car body depth for subsequent passes. */
+        /* Drawn before the car bodies, which paint over it.
+         * No depth write: the shadow does not change the depth the bodies test against. */
         .depth_stencil_state = {
             .enable_depth_test  = true,
             .enable_depth_write = false,
@@ -1821,7 +1958,11 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
     SDL_GPUShader *cf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
         game_car_pixel_spirv,  game_car_pixel_spirv_size,
         game_car_pixel_msl,    game_car_pixel_msl_size,  1, 1);
-    if (!cv || !cf) goto fail;
+    if (!cv || !cf) {
+        if (cv) SDL_ReleaseGPUShader(device, cv);
+        if (cf) SDL_ReleaseGPUShader(device, cf);
+        goto fail;
+    }
 
     r->carPipeline = make_car_pipeline(r, cv, cf, SDL_GPU_SAMPLECOUNT_1, SDL_GPU_FILLMODE_FILL);
     r->carShadowPipeline = make_car_shadow_pipeline(r, cv, cf, SDL_GPU_SAMPLECOUNT_1, SDL_GPU_FILLMODE_FILL);
@@ -1836,7 +1977,11 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
     SDL_GPUShader *hf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
         game_hud_pixel_spirv,  game_hud_pixel_spirv_size,
         game_hud_pixel_msl,    game_hud_pixel_msl_size,  1, 1);
-    if (!hv || !hf) goto fail;
+    if (!hv || !hf) {
+        if (hv) SDL_ReleaseGPUShader(device, hv);
+        if (hf) SDL_ReleaseGPUShader(device, hf);
+        goto fail;
+    }
 
     r->hudPipeline = make_hud_pipeline(r, hv, hf);
     SDL_ReleaseGPUShader(device, hv);
@@ -1850,7 +1995,11 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
     SDL_GPUShader *pf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
         game_particle_pixel_spirv,  game_particle_pixel_spirv_size,
         game_particle_pixel_msl,    game_particle_pixel_msl_size,  0, 0);
-    if (!pv || !pf) goto fail;
+    if (!pv || !pf) {
+        if (pv) SDL_ReleaseGPUShader(device, pv);
+        if (pf) SDL_ReleaseGPUShader(device, pf);
+        goto fail;
+    }
     r->particlePipeline = make_particle_pipeline(r, pv, pf, SDL_GPU_SAMPLECOUNT_1);
     SDL_ReleaseGPUShader(device, pv);
     SDL_ReleaseGPUShader(device, pf);
@@ -1863,7 +2012,11 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
     SDL_GPUShader *tpf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
         game_particle_tex_pixel_spirv,  game_particle_tex_pixel_spirv_size,
         game_particle_tex_pixel_msl,    game_particle_tex_pixel_msl_size,  1, 0);
-    if (!tpv || !tpf) goto fail;
+    if (!tpv || !tpf) {
+        if (tpv) SDL_ReleaseGPUShader(device, tpv);
+        if (tpf) SDL_ReleaseGPUShader(device, tpf);
+        goto fail;
+    }
     r->texParticlePipeline = make_tex_particle_pipeline(r, tpv, tpf, SDL_GPU_SAMPLECOUNT_1);
     SDL_ReleaseGPUShader(device, tpv);
     SDL_ReleaseGPUShader(device, tpf);
@@ -1955,9 +2108,9 @@ void scene_render_gpu_destroy(SceneRendererGPU *r)
                 SDL_ReleaseGPUTexture(r->device, r->texSlots[i].tileTextures[t]);
             if (r->texSlots[i].pairTextures[t])
                 SDL_ReleaseGPUTexture(r->device, r->texSlots[i].pairTextures[t]);
-            if (r->texSlots[i].particleTileTextures[t])
-                SDL_ReleaseGPUTexture(r->device, r->texSlots[i].particleTileTextures[t]);
         }
+        free(r->texSlots[i].atlasRgbaCopy);
+        r->texSlots[i].atlasRgbaCopy = NULL;
     }
     for (int i = 0; i < 256; i++) {
         if (r->flatColorCache[i])
@@ -2048,28 +2201,47 @@ static struct { bool active; int surfIdx; int surfaceFlags; char path[8]; float 
                 float onx[4], ony[4]; bool ovalid[4]; } s_clickHit;
 static bool s_clickWasPending;
 
+/* A particle depth set by scene_render_gpu_set_particle_ndcz(_pervertex)
+ * belongs to the next screen quad only. Once that quad is queued or dropped,
+ * the depth goes back to 0 (near plane), so a quad whose caller sets no depth
+ * (draw_smoke's in-car smoke, the replay panel boxes) draws over the 3D scene
+ * like the SW overlay does, instead of reusing the depth of whatever quad came
+ * before it (issue #322). */
+static void consume_particle_depth(SceneRendererGPU *r)
+{
+    r->particleNdcZ     = 0.0f;
+    r->useParticleNdcZv = false;
+}
+
 void scene_render_gpu_screen_quad_flat(SceneRendererGPU *r,
                                        const float ndcX[4], const float ndcY[4],
                                        float cr, float cg, float cb, float ca)
 {
-    if (!r || !r->particleVerts) return;
-    if (r->particleVertCount + 6 > SCENE_GPU_MAX_PARTICLE_VERTS) return;
-    SceneGPUParticleVertex *v = r->particleVerts + r->particleVertCount;
-    /* Two triangles (v0,v1,v2) and (v0,v2,v3) covering the quad. */
-    static const int idx[6] = {0, 1, 2, 0, 2, 3};
-    bool perZ = r->useParticleNdcZv;
-    for (int i = 0; i < 6; i++) {
-        int k = idx[i];
-        float z = perZ ? r->particleNdcZv[k] : r->particleNdcZ;
-        v[i] = (SceneGPUParticleVertex){ndcX[k], ndcY[k], z, cr, cg, cb, ca};
+    if (!r) return;
+    if (r->particleVerts && r->particleVertCount + 6 <= SCENE_GPU_MAX_PARTICLE_VERTS) {
+        SceneGPUParticleVertex *v = r->particleVerts + r->particleVertCount;
+        /* Two triangles (v0,v1,v2) and (v0,v2,v3) covering the quad. */
+        static const int idx[6] = {0, 1, 2, 0, 2, 3};
+        bool perZ = r->useParticleNdcZv;
+        for (int i = 0; i < 6; i++) {
+            int k = idx[i];
+            float z = perZ ? r->particleNdcZv[k] : r->particleNdcZ;
+            v[i] = (SceneGPUParticleVertex){ndcX[k], ndcY[k], z, cr, cg, cb, ca};
+        }
+        r->particleVertCount += 6;
+    } else if (r->particleVerts) {
+        r->capacityDrops.flatParticleQuads++;
     }
-    r->particleVertCount += 6;
-    r->useParticleNdcZv = false;
+    /* Queued or dropped (buffer full), the quad has used its depth. */
+    consume_particle_depth(r);
 }
 
 void scene_render_gpu_set_particle_ndcz(SceneRendererGPU *r, float ndcZ)
 {
-    if (r) r->particleNdcZ = ndcZ;
+    if (!r) return;
+    r->particleNdcZ     = ndcZ;
+    /* The flat depth replaces any per-vertex depth that no quad consumed. */
+    r->useParticleNdcZv = false;
 }
 
 void scene_render_gpu_set_particle_ndcz_pervertex(SceneRendererGPU *r, const float ndcZ[4])
@@ -2093,17 +2265,12 @@ SDL_GPUTexture *scene_render_gpu_get_tile_texture(SceneRendererGPU *r, int tex_i
     return s->tileTextures[tile_idx];
 }
 
-/* Returns the particle-variant tile texture for tex_idx's slot (tex_idx 18 only).
- * Falls back to the normal tile when absent. */
+/* Returns the tile texture used by the screen-space particle path. There is no
+ * separate particle variant: this is the same texture as
+ * scene_render_gpu_get_tile_texture (same texels, palette index 0 included). */
 SDL_GPUTexture *scene_render_gpu_get_particle_tile_texture(SceneRendererGPU *r, int tex_idx, int tile_idx)
 {
-    if (!r || tex_idx < 0 || tex_idx >= 32) return NULL;
-    SceneTextureHandle slotHandle = r->texIdxToHandle[tex_idx];
-    if (slotHandle == SCENE_TEXTURE_HANDLE_INVALID) return NULL;
-    const SceneGPUTextureSlot *s = &r->texSlots[slotHandle];
-    if (!s->in_use || tile_idx < 0 || tile_idx >= s->numTiles) return NULL;
-    if (s->particleTileTextures[tile_idx]) return s->particleTileTextures[tile_idx];
-    return s->tileTextures[tile_idx];
+    return scene_render_gpu_get_tile_texture(r, tex_idx, tile_idx);
 }
 
 /* Accumulate a textured particle quad for this frame.
@@ -2114,7 +2281,10 @@ bool scene_render_gpu_screen_quad_textured(SceneRendererGPU *r,
                                            float cr, float cg, float cb, float ca)
 {
     if (!r || !r->texParticleVerts || !tex) return false;
-    if (r->texParticleVertCount + 6 > SCENE_GPU_MAX_PARTICLE_VERTS) return false;
+    if (r->texParticleVertCount + 6 > SCENE_GPU_MAX_PARTICLE_VERTS) {
+        r->capacityDrops.texParticleQuadsVertexLimit++;
+        return false;
+    }
 
     /* Extend the last range if it uses the same texture; otherwise open a new one.
      * Only checking the last range (not searching) guarantees each range's vertices
@@ -2124,7 +2294,10 @@ bool scene_render_gpu_screen_quad_textured(SceneRendererGPU *r,
         r->texParticleRanges[r->texParticleRangeCount - 1].tex == tex) {
         ri = r->texParticleRangeCount - 1;
     } else {
-        if (r->texParticleRangeCount >= SCENE_GPU_MAX_TEX_RANGES) return false;
+        if (r->texParticleRangeCount >= SCENE_GPU_MAX_TEX_RANGES) {
+            r->capacityDrops.texParticleQuadsRangeLimit++;
+            return false;
+        }
         ri = r->texParticleRangeCount++;
         r->texParticleRanges[ri].tex   = tex;
         r->texParticleRanges[ri].start = r->texParticleVertCount;
@@ -2145,7 +2318,10 @@ bool scene_render_gpu_screen_quad_textured(SceneRendererGPU *r,
     }
     r->texParticleVertCount              += 6;
     r->texParticleRanges[ri].count       += 6;
-    r->useParticleNdcZv = false;
+    /* Consumed on success only. On a false return the depth stays set:
+     * game_render_quad_screen then queues the same quad through
+     * scene_render_gpu_screen_quad_flat, which must use it. */
+    consume_particle_depth(r);
     return true;
 }
 
@@ -2235,11 +2411,14 @@ static void compute_sky_colors(SceneRendererGPU *r, SDL_FColor *outSkyClear, SDL
  * game_render_draw_sky()) into triangles and uploads them to r->skyVertBuf.
  * Returns false (with *outVertCount left at 0) if there's nothing to draw or
  * the upload failed -- caller should then skip the sky draw for this pass.
+ * *outPassFailed is set only when SDL_BeginGPUCopyPass failed; the caller
+ * then drops its frame or view like for its own failed passes.
  * Identical logic shared between scene_render_gpu_flush_secondary_view() and
  * scene_render_gpu_end_frame(). */
-static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount)
+static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount, bool *outPassFailed)
 {
     *outVertCount = 0;
+    *outPassFailed = false;
     if (!(r->groundColorIdx >= 0 && r->skyPolyN >= 3 && r->skyPipeline && r->skyVertBuf))
         return false;
 
@@ -2263,6 +2442,10 @@ static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount)
     memcpy(gvMapped, gv, (size_t)gi * sizeof(SceneGPUVertex));
     SDL_UnmapGPUTransferBuffer(r->device, r->skyVertXfer);
     SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(r->cmdBuf);
+    if (!cp) {
+        *outPassFailed = true;
+        return false;
+    }
     SDL_GPUTransferBufferLocation gsrc = {.transfer_buffer = r->skyVertXfer};
     SDL_GPUBufferRegion gdst = {.buffer = r->skyVertBuf,
                                 .size = (Uint32)(gi * (int)sizeof(SceneGPUVertex))};
@@ -2283,8 +2466,14 @@ static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount)
 /* BLEND relies on its queued order for correct back-to-front alpha
  * compositing; SHADOW is drawn through its own dedicated loop already (not
  * draw_cmd_kind), included here defensively in case that ever changes. Every
- * other kind is opaque-with-proper-depth-test, so any draw order inside the
- * kind produces the same correct result -- safe to reorder by texture. */
+ * other kind is opaque and depth tested, so it is reordered by texture. That
+ * is not free of visible effect: where two surfaces of one kind tie in depth
+ * (a LESS compare keeps the first one drawn, LESS_OR_EQUAL the last) or
+ * overlap without writing depth (make_tree_pipeline: no depth write, so the
+ * last tree drawn wins where two trees overlap), the order inside the kind
+ * decides which one shows. compare_draw_order
+ * therefore uses a fixed order that does not change between launches; that
+ * order is a choice, not something the original renderer prescribes. */
 static bool draw_kind_is_order_sensitive(SceneGPUDrawKind kind)
 {
     return kind == SCENE_GPU_DRAW_BLEND || kind == SCENE_GPU_DRAW_SHADOW;
@@ -2301,19 +2490,24 @@ static int compare_draw_order(const void *pa, const void *pb)
     const SceneGPUDrawCmd *b = &s_drawOrderSortCtx->drawCmds[ib];
     if (a->kind != b->kind) return (int)a->kind - (int)b->kind;
     if (!draw_kind_is_order_sensitive(a->kind)) {
-        uintptr_t ta = (uintptr_t)a->texture, tb = (uintptr_t)b->texture;
-        if (ta != tb) return (ta < tb) ? -1 : 1;
+        /* Stable key, never the texture pointer: GPU texture addresses
+         * change between launches, and so would the winner of a depth tie. */
+        uint32_t ka = a->textureSortKey, kb = b->textureSortKey;
+        if (ka != kb) return (ka < kb) ? -1 : 1;
         /* draw_cmd_kind also rebinds when forceNearest changes (different
          * sampler), so group by it too -- otherwise same-texture commands
          * with mixed forceNearest can still alternate instead of grouping,
          * causing avoidable rebinds within a texture run. */
         if (a->forceNearest != b->forceNearest) return a->forceNearest ? 1 : -1;
     }
-    return ia - ib; /* stable fallback: preserve original queue order */
+    /* Total order: equal keys keep their queue order, so the result never
+     * depends on how qsort treats equal elements. */
+    return ia - ib;
 }
 
 /* Fills and sorts a draw-command index array (grouped by kind, then by
- * texture within reorderable kinds) so that draw_cmd_kind's per-kind scan
+ * textureSortKey and forceNearest within reorderable kinds, then by queue
+ * index) so that draw_cmd_kind's per-kind scan
  * encounters same-texture commands adjacently far more often -- track tiles
  * vary constantly chunk-to-chunk in queue order, which is what limited the
  * existing same-texture/mvp queue-time batching in
@@ -2373,11 +2567,12 @@ static void repack_draw_order(SceneRendererGPU *r, int *order)
             r->repackDrawCmds[outCmd-1].vertexCount += cmd->vertexCount;
         } else {
             r->repackDrawCmds[outCmd] = (SceneGPUDrawCmd){
-                .texture      = cmd->texture,
-                .vertexStart  = outVert,
-                .vertexCount  = cmd->vertexCount,
-                .kind         = cmd->kind,
-                .forceNearest = cmd->forceNearest,
+                .texture        = cmd->texture,
+                .textureSortKey = cmd->textureSortKey,
+                .vertexStart    = outVert,
+                .vertexCount    = cmd->vertexCount,
+                .kind           = cmd->kind,
+                .forceNearest   = cmd->forceNearest,
             };
             outCmd++;
         }
@@ -2482,6 +2677,21 @@ static SDL_GPUGraphicsPipeline *track_darken_pipeline_for_draw(SceneRendererGPU 
     return r->trackDarkenPipeline;
 }
 
+/* Drops a secondary view's queued scene without drawing it: the same state
+ * reset as after a drawn view (texParticle counts back to the snapshot taken
+ * before this view's draw_road, so an earlier view's pending composite
+ * survives). The caller then returns NULL, for which no composite is queued. */
+static void discard_secondary_view(SceneRendererGPU *r, int savedTexParticleVertCount,
+                                   int savedTexParticleRangeCount)
+{
+    r->vertexCount = 0; r->drawCmdCount = 0;
+    r->carDrawCount = 0; r->carShadowDrawCount = 0;
+    r->particleVertCount = 0;
+    r->texParticleVertCount = savedTexParticleVertCount;
+    r->texParticleRangeCount = savedTexParticleRangeCount;
+    r->groundColorIdx = -1;
+}
+
 SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int slot, int texW, int texH)
 {
       if (!r || !r->cmdBuf) return NULL;
@@ -2519,13 +2729,17 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     int savedTexParticleRangeCount = r->secPreTexParticleRangeCount;
 
     ensure_secondary_textures(r, slot, iTargetW, iTargetH);
-    if (!r->secondaryColorTex[slot] || !r->secondaryDepthTex[slot]) {
-        r->vertexCount = 0; r->drawCmdCount = 0;
-        r->carDrawCount = 0; r->carShadowDrawCount = 0;
-        r->particleVertCount = 0;
-        r->texParticleVertCount = savedTexParticleVertCount;
-        r->texParticleRangeCount = savedTexParticleRangeCount;
-        r->groundColorIdx = -1;
+    /* MSAA on but this slot's multisample targets missing (creation failed):
+     * the shared pipelines are built at msaaSampleCount and must not be bound
+     * to the single-sample targets, so skip this view (no composite is queued
+     * for a NULL return) and let the next begin_frame drop to 1x. */
+    bool bSecMsaaMissing = r->msaaSampleCount > SDL_GPU_SAMPLECOUNT_1
+        && (!r->secondaryMsaaColorTex[slot] || !r->secondaryMsaaDepthTex[slot]);
+    if (bSecMsaaMissing)
+        r->msaaFallbackPending = true;
+    if (!r->secondaryColorTex[slot] || !r->secondaryDepthTex[slot] || bSecMsaaMissing) {
+        note_gpu_frame_failure(r, "secondary view render target creation", "view skipped");
+        discard_secondary_view(r, savedTexParticleVertCount, savedTexParticleRangeCount);
         return NULL;
     }
 
@@ -2543,6 +2757,11 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
             memcpy(mapped, r->vertices, (size_t)r->vertexCount * sizeof(SceneGPUVertex));
             SDL_UnmapGPUTransferBuffer(r->device, r->vertexXfer);
             SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(r->cmdBuf);
+            if (!cp) {
+                note_gpu_frame_failure(r, "secondary view vertex copy pass", "view skipped");
+                discard_secondary_view(r, savedTexParticleVertCount, savedTexParticleRangeCount);
+                return NULL;
+            }
             SDL_GPUTransferBufferLocation srcl = {.transfer_buffer = r->vertexXfer};
             SDL_GPUBufferRegion dstr = {.buffer = r->vertexBuf,
                                         .size = (Uint32)((size_t)r->vertexCount * sizeof(SceneGPUVertex))};
@@ -2553,7 +2772,13 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
 
     /* ---- Sky polygon vertex upload ---- */
     int skyVertCount = 0;
-    bool drawSky = upload_sky_polygon(r, &skyVertCount);
+    bool bSkyPassFailed = false;
+    bool drawSky = upload_sky_polygon(r, &skyVertCount, &bSkyPassFailed);
+    if (bSkyPassFailed) {
+        note_gpu_frame_failure(r, "secondary view sky copy pass", "view skipped");
+        discard_secondary_view(r, savedTexParticleVertCount, savedTexParticleRangeCount);
+        return NULL;
+    }
 
     /* ---- Real smoke/spray/firework particles: draw THIS view's own delta ----
      * game_render_quad_screen queues real smoke (DisplayCarSmoke) and spray/
@@ -2583,6 +2808,11 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
                    (size_t)r->texParticleVertCount * sizeof(SceneGPUTexParticleVertex));
             SDL_UnmapGPUTransferBuffer(r->device, r->texParticleVertXfer);
             SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(r->cmdBuf);
+            if (!cp) {
+                note_gpu_frame_failure(r, "secondary view textured particle copy pass", "view skipped");
+                discard_secondary_view(r, savedTexParticleVertCount, savedTexParticleRangeCount);
+                return NULL;
+            }
             SDL_GPUTransferBufferLocation tpsrc = {.transfer_buffer = r->texParticleVertXfer};
             SDL_GPUBufferRegion tpdst = {.buffer = r->texParticleVertBuf,
                                          .size = (Uint32)(r->texParticleVertCount * (int)sizeof(SceneGPUTexParticleVertex))};
@@ -2650,6 +2880,11 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
         .clear_depth = 1.0f
     };
     SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(r->cmdBuf, &colorInfo, 1, &depthInfo);
+    if (!rp) {
+        note_gpu_frame_failure(r, "secondary view render pass", "view skipped");
+        discard_secondary_view(r, savedTexParticleVertCount, savedTexParticleRangeCount);
+        return NULL;
+    }
     SDL_GPUViewport vp = { .x = 0, .y = 0, .w = (float)iTargetW, .h = (float)iTargetH,
                            .min_depth = 0.0f, .max_depth = 1.0f };
     SDL_SetGPUViewport(rp, &vp);
@@ -2716,13 +2951,30 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
      * an acceptable simplification for this secondary, lower-detail view. */
     if (r->signPipeline)   { SDL_BindGPUGraphicsPipeline(rp, r->signPipeline);   draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_SIGN); }
     if (r->signBkPipeline) { SDL_BindGPUGraphicsPipeline(rp, r->signBkPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_SIGN_BK); }
-    if (r->treePipeline)   { SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);   draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE); }
-    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
-     * divider walls) -- must run after opaque/wall/building/sign/tree so there's
-     * real colour underneath to darken; see trackDarkenPipeline comment. */
-    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
-    if (trackDarkenPipeline) { SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN); }
-    if (r->blendPipeline)  { SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);  draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND); }
+
+    /* Cars come before TREE, TRACK_DARKEN and BLEND, as in the main pass (see
+     * the comment there).
+     *
+     * Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
+     * so a body drawn afterwards paints over it, whatever depth bias the shadow
+     * pipeline uses. */
+    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
+        SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
+        for (int i = 0; i < r->carShadowDrawCount; i++) {
+            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
+            if (!cmd->texture) continue;
+            SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
+            SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
+            SDL_BindGPUVertexBuffers(rp, 0, &cvbb, 1);
+            SDL_GPUBufferBinding cibb = {.buffer = cmd->idxBuf};
+            SDL_BindGPUIndexBuffer(rp, &cibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            tsb.texture = cmd->texture;
+            tsb.sampler = r->sampler;
+            SDL_BindGPUFragmentSamplers(rp, 0, &tsb, 1);
+            SDL_DrawGPUIndexedPrimitives(rp, (Uint32)cmd->idxCount, 1, (Uint32)cmd->firstIndex, 0, 0);
+        }
+    }
 
     if (r->carDrawCount > 0 && r->carPipeline) {
         SDL_BindGPUGraphicsPipeline(rp, r->carPipeline);
@@ -2742,23 +2994,18 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
         }
     }
 
-    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
-        SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
-        for (int i = 0; i < r->carShadowDrawCount; i++) {
-            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
-            if (!cmd->texture) continue;
-            SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
-            SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
-            SDL_BindGPUVertexBuffers(rp, 0, &cvbb, 1);
-            SDL_GPUBufferBinding cibb = {.buffer = cmd->idxBuf};
-            SDL_BindGPUIndexBuffer(rp, &cibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-            tsb.texture = cmd->texture;
-            tsb.sampler = r->sampler;
-            SDL_BindGPUFragmentSamplers(rp, 0, &tsb, 1);
-            SDL_DrawGPUIndexedPrimitives(rp, (Uint32)cmd->idxCount, 1, (Uint32)cmd->firstIndex, 0, 0);
-        }
-    }
+    /* Restore the scene vertex buffer and the shared view VP after the car
+     * loops' own bindings, before resuming SceneGPUDrawCmd draws. */
+    SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
+    SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
+
+    if (r->treePipeline)   { SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);   draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE); }
+    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
+     * divider walls) -- must run after opaque/wall/building/sign/cars/tree so
+     * there's real colour underneath to darken; see trackDarkenPipeline comment. */
+    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
+    if (trackDarkenPipeline) { SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN); }
+    if (r->blendPipeline)  { SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);  draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND); }
 
     if (r->shadowPipeline && r->drawCmdCount > 0) {
         SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);  /* restore scene vertex buffer */
@@ -2830,6 +3077,64 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     return r->secondaryColorTex[slot];
 }
 
+static void append_capacity_drop(char *pszBuf, size_t uSize, const char *pszWhat,
+                                 int iCount, int iLimit, const char *pszUnit)
+{
+    if (iCount <= 0) return;
+    size_t uLen = SDL_strlen(pszBuf);
+    if (uLen + 1 >= uSize) return;
+    SDL_snprintf(pszBuf + uLen, uSize - uLen, " %s=%d (limit %d %s)",
+                 pszWhat, iCount, iLimit, pszUnit);
+}
+
+/* Called once per frame at the start of end_frame, after every view of the
+ * frame was queued. Logs one line for the first frame of a run of frames
+ * that dropped queued draws at a capacity limit, whether or not the Render
+ * Stats log is on; a frame without drops ends the run. With the Render Stats
+ * log on, the drops are also summed for its RENDER DROPS line. */
+static void note_capacity_drops(SceneRendererGPU *r)
+{
+    const SceneGPUCapacityDrops *d = &r->capacityDrops;
+    bool bAny = d->worldQuadsVertexLimit || d->worldQuadsDrawCmdLimit
+             || d->carDraws || d->carShadowDraws || d->flatParticleQuads
+             || d->texParticleQuadsVertexLimit || d->texParticleQuadsRangeLimit;
+    if (!bAny) {
+        r->capacityDropLogged = false;
+        return;
+    }
+    if (g_bRenderStatsLog) {
+        SceneGPUCapacityDrops *w = &r->capacityDropsStatsWindow;
+        w->worldQuadsVertexLimit       += d->worldQuadsVertexLimit;
+        w->worldQuadsDrawCmdLimit      += d->worldQuadsDrawCmdLimit;
+        w->carDraws                    += d->carDraws;
+        w->carShadowDraws              += d->carShadowDraws;
+        w->flatParticleQuads           += d->flatParticleQuads;
+        w->texParticleQuadsVertexLimit += d->texParticleQuadsVertexLimit;
+        w->texParticleQuadsRangeLimit  += d->texParticleQuadsRangeLimit;
+        r->capacityDropFramesStatsWindow++;
+    }
+    if (r->capacityDropLogged) return;
+    r->capacityDropLogged = true;
+    char szDrops[512];
+    szDrops[0] = '\0';
+    append_capacity_drop(szDrops, sizeof(szDrops), "worldQuads/vertices",
+                         d->worldQuadsVertexLimit, SCENE_GPU_MAX_VERTICES, "vertices");
+    append_capacity_drop(szDrops, sizeof(szDrops), "worldQuads/drawcmds",
+                         d->worldQuadsDrawCmdLimit, SCENE_GPU_MAX_DRAW_CMDS, "draw commands");
+    append_capacity_drop(szDrops, sizeof(szDrops), "carDraws",
+                         d->carDraws, SCENE_GPU_MAX_CAR_DRAWS, "car draws");
+    append_capacity_drop(szDrops, sizeof(szDrops), "carShadowDraws",
+                         d->carShadowDraws, SCENE_GPU_MAX_CAR_DRAWS, "car shadow draws");
+    append_capacity_drop(szDrops, sizeof(szDrops), "flatParticleQuads",
+                         d->flatParticleQuads, SCENE_GPU_MAX_PARTICLE_VERTS, "vertices");
+    append_capacity_drop(szDrops, sizeof(szDrops), "texParticleQuads/vertices",
+                         d->texParticleQuadsVertexLimit, SCENE_GPU_MAX_PARTICLE_VERTS, "vertices");
+    append_capacity_drop(szDrops, sizeof(szDrops), "texParticleQuads/ranges",
+                         d->texParticleQuadsRangeLimit, SCENE_GPU_MAX_TEX_RANGES, "ranges");
+    SDL_Log("scene_render_gpu: queued draws dropped at capacity limits this frame:%s; "
+            "logged again only after a frame without drops", szDrops);
+}
+
 void scene_render_gpu_begin_frame(SceneRendererGPU *r)
 {
     if (!r) return;
@@ -2865,6 +3170,21 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
         }
     }
 
+    /* MSAA fallback: an earlier frame or secondary view found MSAA on but its
+     * multisample targets missing and skipped its draws. Drop to 1x here,
+     * before this frame's command buffer is acquired. One log line per event
+     * (the flag is cleared by set_msaa). The caller's saved MSAA level is not
+     * touched; a later scene_render_gpu_set_msaa call with a higher level
+     * tries the multisample targets again. */
+    if (r->msaaFallbackPending) {
+        r->msaaFallbackPending = false;
+        if (r->msaaSampleCount > SDL_GPU_SAMPLECOUNT_1) {
+            SDL_Log("scene_render_gpu: MSAA %dx render targets could not be created; "
+                    "falling back to 1x (MSAA off)", 1 << (int)r->msaaSampleCount);
+            scene_render_gpu_set_msaa(r, 0);
+        }
+    }
+
     r->cmdBuf      = NULL;
     r->swapchainTex = NULL;
     if (r->window && r->pendingVsyncSet) {
@@ -2883,6 +3203,7 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
     r->drawCmdCount      = 0;
     r->gpuDrawCallsThisFrame = 0;
     r->gpuBindsThisFrame     = 0;
+    r->capacityDrops         = (SceneGPUCapacityDrops){0};
     r->carDrawCount      = 0;
     r->carShadowDrawCount = 0;
     r->particleVertCount    = 0;
@@ -2894,7 +3215,18 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
     debug_overlay_surface_labels_reset();
     s_clickHit.active = false;
     s_clickWasPending = g_pendingClickQuery;
+    r->gpuFrameFailedThisFrame = false;
     r->cmdBuf = SDL_AcquireGPUCommandBuffer(r->device);
+    /* Without a command buffer every flush and end_frame returns early, so
+     * the frame is not drawn. Logged once per run of failed acquires. */
+    if (!r->cmdBuf) {
+        if (!r->cmdBufAcquireFailed)
+            SDL_Log("scene_render_gpu: SDL_AcquireGPUCommandBuffer failed (%s); "
+                    "frame not drawn", SDL_GetError());
+        r->cmdBufAcquireFailed = true;
+    } else {
+        r->cmdBufAcquireFailed = false;
+    }
 }
 
 static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
@@ -2908,6 +3240,9 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
 
     Uint64 tQueueEnd = SDL_GetTicksNS();
     r->queueNs = tQueueEnd - r->frameStartNs;
+
+    /* Before any exit below, so a dropped frame still reports its drops. */
+    note_capacity_drops(r);
 
     if (s_clickWasPending) {
         if (s_clickHit.active) {
@@ -2984,9 +3319,10 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         scene_render_gpu_cancel_frame(r);
         return false;
     }
-    ensure_depth_texture(r, renderW, renderH);
+    bool bDepthOk = ensure_depth_texture(r, renderW, renderH);
     ensure_offscreen_texture(r, renderW, renderH);
     if (!r->offscreenTex) {
+        note_gpu_frame_failure(r, "offscreen texture creation", "frame dropped");
         scene_render_gpu_cancel_frame(r);
         return false;
     }
@@ -3005,8 +3341,29 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         }
     }
     bool useMSAA = r->msaaSampleCount > SDL_GPU_SAMPLECOUNT_1;
-    if (useMSAA) ensure_msaa_textures(r, renderW, renderH);
-    if (useMSAA && (!r->msaaTex || !r->msaaDepthTex)) useMSAA = false;
+    if (useMSAA) {
+        ensure_msaa_textures(r, renderW, renderH);
+        if (!r->msaaTex || !r->msaaDepthTex) {
+            /* The scene pipelines are built at msaaSampleCount; drawing them
+             * into the single-sample targets instead is an invalid
+             * pipeline/target sample-count pairing (driver hang risk). Drop
+             * this frame (no swapchain texture is acquired yet, so the
+             * command buffer can be cancelled) and let the next begin_frame
+             * fall back to 1x. */
+            r->msaaFallbackPending = true;
+            note_gpu_frame_failure(r, "MSAA render target creation", "frame dropped");
+            scene_render_gpu_cancel_frame(r);
+            return false;
+        }
+    }
+    /* Without MSAA the scene pass renders into depthTex; binding a NULL depth
+     * target is invalid, so drop the frame. ensure_depth_texture retries the
+     * creation on the next frame. */
+    if (!useMSAA && !bDepthOk) {
+        note_gpu_frame_failure(r, "depth texture creation", "frame dropped");
+        scene_render_gpu_cancel_frame(r);
+        return false;
+    }
 
     /* Sort + physically repack BEFORE uploading -- the upload below just
      * copies r->vertices as-is, so reordering it afterward would be too
@@ -3029,6 +3386,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
             SDL_UnmapGPUTransferBuffer(r->device, r->vertexXfer);
 
             SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(r->cmdBuf);
+            if (!cp) {
+                note_gpu_frame_failure(r, "vertex copy pass", "frame dropped");
+                scene_render_gpu_cancel_frame(r);
+                return false;
+            }
             SDL_GPUTransferBufferLocation srcl = {.transfer_buffer = r->vertexXfer};
             SDL_GPUBufferRegion dstr = {.buffer = r->vertexBuf,
                                         .size = (Uint32)((size_t)r->vertexCount * sizeof(SceneGPUVertex))};
@@ -3085,6 +3447,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
                 SDL_UnmapGPUTransferBuffer(r->device, r->hudXfer);
 
                 SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(r->cmdBuf);
+                if (!cp) {
+                    note_gpu_frame_failure(r, "HUD copy pass", "frame dropped");
+                    scene_render_gpu_cancel_frame(r);
+                    return false;
+                }
                 SDL_GPUTextureTransferInfo srcl = {.transfer_buffer = r->hudXfer};
                 SDL_GPUTextureRegion dstr = {
                     .texture = r->hudOverlayTex,
@@ -3103,7 +3470,13 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
 
     /* ---- Sky polygon vertex upload ---- */
     int skyVertCount = 0;
-    bool drawSky = upload_sky_polygon(r, &skyVertCount);
+    bool bSkyPassFailed = false;
+    bool drawSky = upload_sky_polygon(r, &skyVertCount, &bSkyPassFailed);
+    if (bSkyPassFailed) {
+        note_gpu_frame_failure(r, "sky copy pass", "frame dropped");
+        scene_render_gpu_cancel_frame(r);
+        return false;
+    }
 
     Uint64 tSkyUpload = SDL_GetTicksNS();
     r->skyUploadNs = tSkyUpload - tHudUpload;
@@ -3124,6 +3497,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
             memcpy(pm, r->particleVerts, (size_t)r->particleVertCount * sizeof(SceneGPUParticleVertex));
             SDL_UnmapGPUTransferBuffer(r->device, r->particleVertXfer);
             SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(r->cmdBuf);
+            if (!cp) {
+                note_gpu_frame_failure(r, "particle copy pass", "frame dropped");
+                scene_render_gpu_cancel_frame(r);
+                return false;
+            }
             SDL_GPUTransferBufferLocation psrc = {.transfer_buffer = r->particleVertXfer};
             SDL_GPUBufferRegion pdst = {.buffer = r->particleVertBuf,
                                         .size = (Uint32)(r->particleVertCount * (int)sizeof(SceneGPUParticleVertex))};
@@ -3154,6 +3532,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
                    (size_t)r->texParticleVertCount * sizeof(SceneGPUTexParticleVertex));
             SDL_UnmapGPUTransferBuffer(r->device, r->texParticleVertXfer);
             SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(r->cmdBuf);
+            if (!cp) {
+                note_gpu_frame_failure(r, "textured particle copy pass", "frame dropped");
+                scene_render_gpu_cancel_frame(r);
+                return false;
+            }
             SDL_GPUTransferBufferLocation tpsrc = {.transfer_buffer = r->texParticleVertXfer};
             SDL_GPUBufferRegion tpdst = {.buffer = r->texParticleVertBuf,
                                          .size = (Uint32)(r->texParticleVertCount * (int)sizeof(SceneGPUTexParticleVertex))};
@@ -3206,6 +3589,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         .clear_depth = 1.0f
     };
     SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(r->cmdBuf, &colorInfo, 1, &depthInfo);
+    if (!rp) {
+        note_gpu_frame_failure(r, "scene render pass", "frame dropped");
+        scene_render_gpu_cancel_frame(r);
+        return false;
+    }
 
     SDL_GPUViewport vp = {
         .x = 0, .y = 0,
@@ -3271,12 +3659,12 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
     scene_render_gpu_build_vp(r, viewVP);
     SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
 
-    /* Draw order: OPAQUE → WALL → BUILDING → TREE → TRACK_DARKEN → BLEND →
-     * CARS → shadows → PARTICLES → SIGN (last, in its own post-copy pass).
+    /* Draw order: OPAQUE → WALL → BUILDING → car shadows → CARS → TREE →
+     * TRACK_DARKEN → BLEND → PARTICLES → SIGN (last, in its own post-copy pass).
      * Opaque and wall establish the depth buffer for solid track geometry.
      * Building polygons follow (LESS_OR_EQUAL + small bias for coplanar decals).
-     * Everything else that needs to test against real scene depth (trees,
-     * track-darken, translucent blend, cars, shadows, particles) draws next,
+     * Everything else that needs to test against real scene depth (car
+     * shadows, cars, trees, track-darken, translucent blend, particles) draws next,
      * all still inside this one continuous render pass -- see #258 below for
      * why cars in particular must never cross the sign depth-copy's pass
      * boundary. Signs come last of all, in their own pass, so the full depth
@@ -3301,21 +3689,32 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         SDL_BindGPUGraphicsPipeline(rp, r->bfBuildingPipeline);
         draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BF_BUILDING);
     }
-    if (r->treePipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);
-        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE);
-    }
-    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
-     * divider walls) -- must run after opaque/wall/building/tree so there's
-     * real colour underneath to darken; see trackDarkenPipeline comment. */
-    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
-    if (trackDarkenPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline);
-        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN);
-    }
-    if (r->blendPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);
-        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND);
+
+    /* Cars come before TREE, TRACK_DARKEN and BLEND: those three test depth
+     * but write none, so a car drawn after them painted over any of them that
+     * lies in front of it. Drawn first, the car's depth makes a nearer tree,
+     * glass or blend surface draw over the car (as the software renderer's
+     * back-to-front order does) and a farther one fail the depth test.
+     *
+     * Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
+     * so a body drawn afterwards paints over it, whatever depth bias the shadow
+     * pipeline uses. */
+    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
+        SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
+        for (int i = 0; i < r->carShadowDrawCount; i++) {
+            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
+            if (!cmd->texture) continue;
+            SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
+            SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
+            SDL_BindGPUVertexBuffers(rp, 0, &cvbb, 1);
+            SDL_GPUBufferBinding cibb = {.buffer = cmd->idxBuf};
+            SDL_BindGPUIndexBuffer(rp, &cibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            tsb.texture = cmd->texture;
+            tsb.sampler = r->sampler;
+            SDL_BindGPUFragmentSamplers(rp, 0, &tsb, 1);
+            SDL_DrawGPUIndexedPrimitives(rp, (Uint32)cmd->idxCount, 1, (Uint32)cmd->firstIndex, 0, 0);
+        }
     }
 
     if (r->carDrawCount > 0 && r->carPipeline) {
@@ -3336,24 +3735,27 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         }
     }
 
-    /* Car shadow pass: drawn after car body so car-written depth blocks shadow
-     * on the car surface (LESS_OR_EQUAL fails where car body wrote smaller depth). */
-    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
-        SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
-        for (int i = 0; i < r->carShadowDrawCount; i++) {
-            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
-            if (!cmd->texture) continue;
-            SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
-            SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
-            SDL_BindGPUVertexBuffers(rp, 0, &cvbb, 1);
-            SDL_GPUBufferBinding cibb = {.buffer = cmd->idxBuf};
-            SDL_BindGPUIndexBuffer(rp, &cibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-            tsb.texture = cmd->texture;
-            tsb.sampler = r->sampler;
-            SDL_BindGPUFragmentSamplers(rp, 0, &tsb, 1);
-            SDL_DrawGPUIndexedPrimitives(rp, (Uint32)cmd->idxCount, 1, (Uint32)cmd->firstIndex, 0, 0);
-        }
+    /* The car loops above bound their own vertex buffers and pushed per-object
+     * MVPs into the same uniform slot: restore the scene vertex buffer and the
+     * shared view VP before resuming SceneGPUDrawCmd draws. */
+    SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
+    SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
+
+    if (r->treePipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);
+        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE);
+    }
+    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
+     * divider walls) -- must run after opaque/wall/building/cars/tree so there's
+     * real colour underneath to darken; see trackDarkenPipeline comment. */
+    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
+    if (trackDarkenPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline);
+        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN);
+    }
+    if (r->blendPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);
+        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND);
     }
 
     /* Road shadow pass: drawn after car mesh so the car's written depth masks the
@@ -3423,6 +3825,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         rp = NULL;
 
         SDL_GPUCopyPass *dcp = SDL_BeginGPUCopyPass(r->cmdBuf);
+        if (!dcp) {
+            note_gpu_frame_failure(r, "sign depth copy pass", "frame dropped");
+            scene_render_gpu_cancel_frame(r);
+            return false;
+        }
         SDL_GPUTextureLocation dcSrc = { .texture = r->depthTex };
         SDL_GPUTextureLocation dcDst = { .texture = r->signDepthCopyTex };
         SDL_CopyGPUTextureToTexture(dcp, &dcSrc, &dcDst, (Uint32)renderW, (Uint32)renderH, 1, false);
@@ -3438,6 +3845,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
             .clear_depth = 1.0f
         };
         rp = SDL_BeginGPURenderPass(r->cmdBuf, &colorInfoB, 1, &depthInfoB);
+        if (!rp) {
+            note_gpu_frame_failure(r, "sign render pass", "frame dropped");
+            scene_render_gpu_cancel_frame(r);
+            return false;
+        }
         SDL_SetGPUViewport(rp, &vp);
         SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
@@ -3485,6 +3897,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
             .store_op = SDL_GPU_STOREOP_STORE
         };
         SDL_GPURenderPass *hrp = SDL_BeginGPURenderPass(r->cmdBuf, &hudColor, 1, NULL);
+        if (!hrp) {
+            note_gpu_frame_failure(r, "HUD render pass", "frame dropped");
+            scene_render_gpu_cancel_frame(r);
+            return false;
+        }
         /* hudVertBuf is a static full -1..1 NDC quad (no per-frame geometry
          * update), so it always maps 1:1 onto whatever viewport it's drawn
          * with -- if the render target is WIDER than the HUD source's own
@@ -3516,8 +3933,13 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &hpu, sizeof(hpu));
         SDL_GPUBufferBinding hvbb = {.buffer = r->hudVertBuf};
         SDL_BindGPUVertexBuffers(hrp, 0, &hvbb, 1);
+        /* The HUD is the game's palette-indexed pixel art, drawn over the
+         * whole render target: sample it with nearest filtering, not the
+         * user's world filter (r->sampler, which can be bilinear or
+         * anisotropic and would smooth the HUD whenever the target is larger
+         * than the HUD source, for example at render scale above 1). */
         tsb.texture = r->hudOverlayTex;
-        tsb.sampler = r->sampler;
+        tsb.sampler = r->samplerNearest;
         SDL_BindGPUFragmentSamplers(hrp, 0, &tsb, 1);
         SDL_DrawGPUPrimitives(hrp, 6, 1, 0, 0);
         SDL_EndGPURenderPass(hrp);
@@ -3528,6 +3950,7 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
     if (bReadback) {
         SDL_GPUCopyPass *pReadbackPass = SDL_BeginGPUCopyPass(r->cmdBuf);
         if (!pReadbackPass) {
+            note_gpu_frame_failure(r, "readback copy pass", "frame dropped");
             scene_render_gpu_cancel_frame(r);
             return false;
         }
@@ -3642,6 +4065,10 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         }
         SDL_ReleaseGPUFence(r->device, pFence);
     }
+    /* A frame without GPU failures ends a run of failing frames, so the next
+     * failure is logged again. */
+    if (bFrameOk && !r->gpuFrameFailedThisFrame)
+        r->gpuFrameFailureLogged = false;
     r->submitNs = SDL_GetTicksNS() - tHudPost;
 
     /* Perf-investigation instrumentation (see g_bRenderStatsLog): draw-
@@ -3683,6 +4110,22 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
                      r->submitNs            / 1000000.0,
                      (r->queueNs + r->sortRepackNs + r->uploadNs
                       + r->drawNs + r->hudPostNs + r->submitNs) / 1000000.0);
+            /* Capacity drops summed since the previous RENDER DROPS line
+             * (frames = frames with any drop; counts are rejected queue
+             * calls, see SceneGPUCapacityDrops). */
+            const SceneGPUCapacityDrops *pDropWin = &r->capacityDropsStatsWindow;
+            SDL_Log("RENDER DROPS: frames=%d worldQuads/vertices=%d "
+                     "worldQuads/drawcmds=%d carDraws=%d carShadowDraws=%d "
+                     "flatParticleQuads=%d texParticleQuads/vertices=%d "
+                     "texParticleQuads/ranges=%d",
+                     r->capacityDropFramesStatsWindow,
+                     pDropWin->worldQuadsVertexLimit, pDropWin->worldQuadsDrawCmdLimit,
+                     pDropWin->carDraws, pDropWin->carShadowDraws,
+                     pDropWin->flatParticleQuads,
+                     pDropWin->texParticleQuadsVertexLimit,
+                     pDropWin->texParticleQuadsRangeLimit);
+            r->capacityDropsStatsWindow      = (SceneGPUCapacityDrops){0};
+            r->capacityDropFramesStatsWindow = 0;
         }
     }
     return bFrameOk;
@@ -3787,7 +4230,6 @@ void scene_render_gpu_set_horizon(SceneRendererGPU *r, int colorIdx, bool anyGro
 static void rebuild_sampler(SceneRendererGPU *r)
 {
     static const float k_aniso[] = {2.0f, 4.0f, 8.0f, 16.0f};
-    if (r->sampler) SDL_ReleaseGPUSampler(r->device, r->sampler);
     int filter = r->textureFilter;
     int al = (r->anisotropyLevel >= 0 && r->anisotropyLevel <= 3) ? r->anisotropyLevel : 3;
     SDL_GPUSamplerCreateInfo si = {
@@ -3802,7 +4244,19 @@ static void rebuild_sampler(SceneRendererGPU *r)
         .mip_lod_bias      = r->lodBias,
         .max_lod           = r->disableMipmaps ? 0.0f : 1000.0f,
     };
-    r->sampler = SDL_CreateGPUSampler(r->device, &si);
+    /* Create first: if creation fails the previous sampler stays in use
+     * (with the previous filter settings) instead of r->sampler being NULL. */
+    SDL_GPUSampler *pNew = SDL_CreateGPUSampler(r->device, &si);
+    if (!pNew) {
+        if (!r->samplerRebuildFailed)
+            SDL_Log("scene_render_gpu: SDL_CreateGPUSampler failed (%s); "
+                    "keeping the previous texture sampler", SDL_GetError());
+        r->samplerRebuildFailed = true;
+        return;
+    }
+    r->samplerRebuildFailed = false;
+    if (r->sampler) SDL_ReleaseGPUSampler(r->device, r->sampler);
+    r->sampler = pNew;
 }
 
 void scene_render_gpu_set_texture_filter(SceneRendererGPU *r, int filter)
@@ -4019,6 +4473,7 @@ void scene_render_gpu_set_cull_mode(SceneRendererGPU *r, int mode)
     if (r->signBkPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkPipeline);      r->signBkPipeline      = NULL; }
     if (r->signDepthPipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signDepthPipeline);   r->signDepthPipeline   = NULL; }
     if (r->signBkDepthPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkDepthPipeline); r->signBkDepthPipeline = NULL; }
+    if (r->treePipeline)        { SDL_ReleaseGPUGraphicsPipeline(r->device, r->treePipeline);        r->treePipeline        = NULL; }
     if (r->wallPipeline)        { SDL_ReleaseGPUGraphicsPipeline(r->device, r->wallPipeline);        r->wallPipeline        = NULL; }
     if (r->bfWallPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfWallPipeline);      r->bfWallPipeline      = NULL; }
     if (r->shadowPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->shadowPipeline);      r->shadowPipeline      = NULL; }
@@ -4035,8 +4490,17 @@ void scene_render_gpu_set_cull_mode(SceneRendererGPU *r, int mode)
 void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
 {
     if (!r) return;
-    SDL_GPUSampleCount sc = level_to_sample_count(level);
+    SDL_GPUSampleCount scRequested = level_to_sample_count(level);
+    SDL_GPUSampleCount sc = clamp_supported_sample_count(r, scRequested);
+    /* Log a clamp once per new request: callers re-apply the saved level
+     * (race start, settings apply), which would otherwise repeat the line. */
+    if (sc != scRequested && scRequested != r->msaaRequestedCount)
+        SDL_Log("scene_render_gpu: MSAA %dx not supported for colour target format %d "
+                "and D32_FLOAT depth; using %dx",
+                1 << (int)scRequested, (int)r->colorTargetFormat, 1 << (int)sc);
+    r->msaaRequestedCount = scRequested;
     if (sc == r->msaaSampleCount) return;
+    r->msaaFallbackPending = false;
 
     SDL_WaitForGPUIdle(r->device);
 
@@ -4105,6 +4569,7 @@ void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
         r->shadowPipeline   = make_shadow_pipeline(r, sv, sfBl,       sc,    fm);
         r->trackDarkenPipeline = make_track_darken_pipeline(r, sv, sfOp, sc, fm);
         r->skyPipeline      = make_sky_pipeline(r, sv, sfOp, sc);
+        r->treePipeline     = make_tree_pipeline   (r, sv, sfOp,               sc, fm);
     }
     if (sv && sfTrack) {
         r->trackDarkenBorderPipeline = make_track_darken_pipeline(r, sv, sfTrack, sc, fm);
@@ -4271,12 +4736,19 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
         s->in_use = 0; free(tileRgba); free(atlasRgba); s->atlasRgbaCopy = NULL;
         return SCENE_TEXTURE_HANDLE_INVALID;
     }
-    /* Max TBs: numTiles (tiles) + 2*(numTiles-1) (pairs + flipped) + numTiles (particle tiles) <= 4*numTiles */
-    SDL_GPUTransferBuffer *tbs[SCENE_GPU_MAX_TILES_PER_SLOT * 4];
+    /* Max TBs: numTiles (tiles) + (numTiles-1) (pairs) < 2*numTiles */
+    SDL_GPUTransferBuffer *tbs[SCENE_GPU_MAX_TILES_PER_SLOT * 2];
     int nTbs = 0;
     bool uploadOk = true;
 
     SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(uploadCmd);
+    if (!cp) {
+        SDL_Log("scene_render_gpu: texture upload copy pass failed for tex_idx=%d (%s)",
+                tex_idx, SDL_GetError());
+        SDL_CancelGPUCommandBuffer(uploadCmd);
+        s->in_use = 0; free(tileRgba); free(atlasRgba); s->atlasRgbaCopy = NULL;
+        return SCENE_TEXTURE_HANDLE_INVALID;
+    }
 
     /* --- Per-tile textures --- */
     for (int t = 0; t < numTiles && uploadOk; t++) {
@@ -4301,39 +4773,6 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
     }
 
     free(tileRgba);
-
-    /* --- Particle tile textures (cargen / tex_idx 18 only) ---
-     * Identical to tileTextures but palette index 0 is forced to opaque white so that
-     * the particle shader's (texture × vertex_colour) multiply produces the vertex colour
-     * for those pixels.  SW's POLYTEX substitutes index 0 with the car's runtime colour;
-     * this is the closest GPU equivalent for smoke/fire quads. */
-    if (tex_idx == 18 && uploadOk) {
-        uint8 *ptRgba = malloc((size_t)(tileSize * tileSize * 4));
-        if (ptRgba) {
-            for (int t = 0; t < numTiles && uploadOk; t++) {
-                int col = t % tilesPerRow;
-                int row = t / tilesPerRow;
-                for (int y = 0; y < tileSize; y++) {
-                    int srcRow = row * tileSize + y;
-                    for (int x = 0; x < tileSize; x++) {
-                        int atlasIdx = srcRow * width + col * tileSize + x;
-                        int srcOff   = atlasIdx * 4;
-                        int dstOff   = (y * tileSize + x) * 4;
-                        ptRgba[dstOff+0] = atlasRgba[srcOff+0];
-                        ptRgba[dstOff+1] = atlasRgba[srcOff+1];
-                        ptRgba[dstOff+2] = atlasRgba[srcOff+2];
-                        ptRgba[dstOff+3] = atlasRgba[srcOff+3];
-                    }
-                }
-                SDL_GPUTexture *ptex = NULL;
-                SDL_GPUTransferBuffer *ptb = stage_rgba_upload(r->device, cp, ptRgba, tileSize, tileSize, &ptex);
-                if (!ptb) { uploadOk = false; break; }
-                tbs[nTbs++] = ptb;
-                s->particleTileTextures[t] = ptex;
-            }
-            free(ptRgba);
-        }
-    }
 
     /* --- Pair textures: tile N (left) + tile N+1 (right), used for walls ---
      * SW's polyt reads both tiles through a SINGLE base pointer (tile N's own
@@ -4408,7 +4847,7 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
 
     /* Generate mipmaps in small batches, each its own command buffer submit,
      * instead of every texture in the slot crammed into one submit. A single
-     * slot can have up to ~3*256 textures (tiles + particle tiles + pairs)
+     * slot can have up to ~2*256 textures (tiles + pairs)
      * needing mipmaps -- too many separate command buffer submits overloads
      * some Android GPU drivers, but cramming hundreds of
      * SDL_GenerateMipmapsForGPUTexture calls into a SINGLE submit risks the
@@ -4418,12 +4857,10 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
      * in submission order, so the base-level pixel data is already resident
      * by the time these run. */
     if (uploadOk && mip_level_count(tileSize, tileSize) > 1) {
-        SDL_GPUTexture *mipTexs[SCENE_GPU_MAX_TILES_PER_SLOT * 3];
+        SDL_GPUTexture *mipTexs[SCENE_GPU_MAX_TILES_PER_SLOT * 2];
         int nMipTexs = 0;
-        for (int t = 0; t < numTiles; t++) {
-            if (s->tileTextures[t])         mipTexs[nMipTexs++] = s->tileTextures[t];
-            if (s->particleTileTextures[t]) mipTexs[nMipTexs++] = s->particleTileTextures[t];
-        }
+        for (int t = 0; t < numTiles; t++)
+            if (s->tileTextures[t]) mipTexs[nMipTexs++] = s->tileTextures[t];
         for (int n = 0; n + 1 < numTiles; n++)
             if (s->pairTextures[n]) mipTexs[nMipTexs++] = s->pairTextures[n];
 
@@ -4460,7 +4897,6 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
         for (int t = 0; t < numTiles; t++) {
             if (s->tileTextures[t])         { SDL_ReleaseGPUTexture(r->device, s->tileTextures[t]);         s->tileTextures[t]         = NULL; }
             if (s->pairTextures[t])         { SDL_ReleaseGPUTexture(r->device, s->pairTextures[t]);         s->pairTextures[t]         = NULL; }
-            if (s->particleTileTextures[t]) { SDL_ReleaseGPUTexture(r->device, s->particleTileTextures[t]); s->particleTileTextures[t] = NULL; }
         }
         s->in_use = 0;
         free(s->atlasRgbaCopy);
@@ -5423,6 +5859,16 @@ static void save_picked_texture_png(const SceneGPUTextureSlot *slot, int surfIdx
  * Callers always set verts[i].u = verts[i].v = 0 (confirmed in drawtrk3.c).
  * UVs come from startsx[4] / startsy[4] globals (16.16 fixed-point).
  * -------------------------------------------------------------------------- */
+
+/* Smallest screen cross product, in square software-renderer pixels, that the
+ * floor-like back-texture test counts as back-facing. SW (POLYTEX) computes the
+ * same cross product on integer SW framebuffer coordinates and substitutes when
+ * it is positive, so its smallest back-facing value is 1. The GPU computes it on
+ * unrounded coordinates; requiring 1 square SW pixel keeps quads that are seen
+ * almost edge-on (near-zero area on screen) from switching tiles on float noise.
+ * The value is a chosen deadzone of SW size, not a measured one. */
+#define SCENE_GPU_BACK_TEX_MIN_CROSS_SW_PX2 1.0f
+
 void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
                                          const SceneRenderVertex verts[4],
                                          SceneTextureHandle texture,
@@ -5431,8 +5877,16 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
 {
     if (!r || !r->cmdBuf) return;
     if (surfaceFlags & SURFACE_FLAG_SKIP_RENDER) return;
-    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) return;
-    if (r->drawCmdCount >= SCENE_GPU_MAX_DRAW_CMDS)  return;
+    /* Counted before the frustum cull and the texture checks below, so a
+     * dropped quad may be one that would have been skipped anyway. */
+    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) {
+        r->capacityDrops.worldQuadsVertexLimit++;
+        return;
+    }
+    if (r->drawCmdCount >= SCENE_GPU_MAX_DRAW_CMDS) {
+        r->capacityDrops.worldQuadsDrawCmdLimit++;
+        return;
+    }
     if (scene_render_gpu_quad_frustum_culled(r, verts)) return;
     s_lastUV.valid = false;
     s_lastUV.isFloorLike = false;
@@ -5474,6 +5928,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
 
     SceneGPUTextureSlot *slot = NULL;
     SDL_GPUTexture *gpuTex    = NULL;
+    uint32_t gpuTexSortKey    = 0; /* set together with every gpuTex choice below */
     if (texture > 0 && texture < SCENE_GPU_MAX_TEXTURE_SLOTS &&
         r->texSlots[texture].in_use) {
         slot = &r->texSlots[texture];
@@ -5492,9 +5947,11 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
      * not a 3D world-space face-normal dot product. A fixed-vertex-order world-space normal
      * doesn't track the current screen-space winding, so it misfires on twisted/rotated
      * geometry whose face normal doesn't point "the expected way" for its winding. Ported
-     * directly from the decompiled source, with the Y-flip (GPU view-space Y-up vs SW
-     * screen-space Y-down) and the 80-unit near-camera clamp used throughout this file for
-     * screen-space tests. */
+     * from the decompiled source with the 80-unit near-camera clamp SW also applies. gsy is
+     * negated so that gsx/gsy have the orientation of SW's framebuffer (x right, y down);
+     * the cross product below then has the same sign as SW's
+     * (x0-x1)*(y0-y2) - (y0-y1)*(x0-x2), and SW substitutes when that is positive
+     * (polytex.c, confirmed by reading). */
     bool isBackTexSign = false;
     if ((surfaceFlags & SURFACE_FLAG_BACK) && slot) {
         /* Gated to isFloorLike: applying the screen-space test unconditionally regressed
@@ -5511,6 +5968,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         bool backIsFloorLike = fabsf(bnrmZ) > sqrtf(bnrmX*bnrmX + bnrmY*bnrmY);
 
         float cross;
+        bool isBackFacing;
         if (backIsFloorLike) {
             const float (*M)[3] = r->proj.view;
             float gsx[4], gsy[4];
@@ -5528,23 +5986,24 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
             bool v1eqv2 = (gsx[1] == gsx[2] && gsy[1] == gsy[2]);
             int refIdx = v1eqv2 ? 3 : 2;
             cross = (gsx[0]-gsx[1])*(gsy[0]-gsy[refIdx]) - (gsy[0]-gsy[1])*(gsx[0]-gsx[refIdx]);
+            /* gsx/gsy are view x/z and y/z (tangent units). SW framebuffer coordinates are
+             * fovScale * screenScale / 64 pixels per tangent unit on both axes (drawtrk3.c and
+             * scene_render_software.c: (screenScale * (fovScale * v / z + centre)) >> 6), so the
+             * cross product converts with the square of that factor. SW pixels rather than
+             * render pixels keep the decision independent of render scale and window size. */
+            float swPxPerTan = r->camera.fovScale * (float)r->proj.screenScale / 64.0f;
+            isBackFacing = swPxPerTan > 0.0f
+                        && cross * (swPxPerTan * swPxPerTan) > SCENE_GPU_BACK_TEX_MIN_CROSS_SW_PX2;
         } else {
-            /* Original world-space face-normal dot product (kept for non-floor-like quads). */
+            /* World-space face-normal dot product for non-floor-like quads; no deadzone. */
             cross = bnrmX*(r->camera.viewX - verts[0].x)
                   + bnrmY*(r->camera.viewY - verts[0].y)
                   + bnrmZ*(r->camera.viewZ - verts[0].z);
+            isBackFacing = cross < 0.0f;
         }
         s_lastUV.backDot = cross;
         s_lastUV.backOrigIdx = surfIdx;
-        /* Deadzone around zero: SW computes this test on actual integer screen pixels at its
-         * native low resolution, which stabilizes borderline cases our continuous-float
-         * screen-space proxy doesn't reproduce -- the same quad's cross value can land on
-         * opposite sides of zero at a razor-thin magnitude (~0.1) between drive directions,
-         * flip-flopping the substitution even though SW shows the same texture both ways.
-         * Treating small-magnitude crossings as "not clearly back-facing" avoids that; the
-         * threshold is a judgment call, not derived. Only needed for the floor-like/screen-space
-         * path -- the world-space path for walls never needed one. */
-        if (backIsFloorLike ? (cross < -1.0f) : (cross < 0.0f)) {
+        if (isBackFacing) {
             int newType = texture_back[256 * slot->tex_idx + surfIdx];
             int newIdx  = newType & SURFACE_MASK_TEXTURE_INDEX;
             if (newIdx >= 0 && newIdx < slot->numTiles) {
@@ -5597,16 +6056,17 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
      * removal above (thin single-face quads render fine from both sides) -- unless
      * a real single-sided sign-wall is ever found to depend on the plain-color
      * fallback, which hasn't been confirmed to exist in this codebase. */
-    bool wallFrontFacing = true;
 
     if (slot) {
+        int bankOwner = scene_gpu_texture_bank_sort_owner(slot, (int)texture);
         /* Wall surfaces use the pair texture (tile N + tile N+1 side by side).
          * Fall back to the single tile if no pair was created (last-column tile). */
-        if (isWall && wallFrontFacing && surfIdx >= 0 && surfIdx < slot->numTiles
-                   && slot->pairTextures[surfIdx])
+        if (isWall && surfIdx >= 0 && surfIdx < slot->numTiles
+                   && slot->pairTextures[surfIdx]) {
             gpuTex = slot->pairTextures[surfIdx];
-        else {
-            if (isWall && wallFrontFacing && surfIdx >= 0 && surfIdx < slot->numTiles
+            gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_PAIR, bankOwner, surfIdx);
+        } else {
+            if (isWall && surfIdx >= 0 && surfIdx < slot->numTiles
                        && !slot->pairTextures[surfIdx]) {
                 /* PAIR-MISS: fires when a wall surface expects a pair texture but the
                  * atlas had no adjacent tile to pair with for this surfIdx.  Useful for
@@ -5621,8 +6081,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
                             (double)verts[0].x, (double)verts[0].y, (double)verts[0].z);
                 }
             }
-            if (surfIdx >= 0 && surfIdx < slot->numTiles)
+            if (surfIdx >= 0 && surfIdx < slot->numTiles) {
                 gpuTex = slot->tileTextures[surfIdx];
+                gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_TILE, bankOwner, surfIdx);
+            }
         }
     }
 
@@ -5669,11 +6131,13 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
             if (shadeLevel < 0) shadeLevel = 0;
             if (shadeLevel >= SCENE_GPU_SHADE_LEVELS) shadeLevel = SCENE_GPU_SHADE_LEVELS - 1;
             gpuTex = r->shadeLevelTex[shadeLevel];
+            gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_SHADE, 0, shadeLevel);
             isTrackDarken = true;
             if (!gpuTex) return;
         } else {
             int colorIdx = surfaceFlags & SURFACE_MASK_TEXTURE_INDEX;
             gpuTex = get_flat_color_texture(r, colorIdx);
+            gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_FLAT, 0, colorIdx);
             if (!gpuTex) return;
         }
         isFlatColor = true;
@@ -5934,7 +6398,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         }
     }
 
-    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) return;
+    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) {
+        r->capacityDrops.worldQuadsVertexLimit++;
+        return;
+    }
 
     /* Near-plane fix (part 2 of 2): push each vertex forward along the camera
      * forward direction until fVz >= SCENE_GPU_NEAR.  Part 1 (backface check
@@ -5993,11 +6460,12 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
     } else {
         SceneGPUDrawCmd *cmd = &r->drawCmds[r->drawCmdCount++];
         *cmd = (SceneGPUDrawCmd){
-            .texture      = gpuTex,
-            .vertexStart  = base,
-            .vertexCount  = 6,
-            .kind         = kind,
-            .forceNearest = isCloud,
+            .texture        = gpuTex,
+            .textureSortKey = gpuTexSortKey,
+            .vertexStart    = base,
+            .vertexCount    = 6,
+            .kind           = kind,
+            .forceNearest   = isCloud,
         };
     }
     r->vertexCount += 6;
@@ -6014,7 +6482,11 @@ void scene_render_gpu_queue_car_draw(SceneRendererGPU *r,
                                       int idxCount,
                                       const float mvp[16])
 {
-    if (!r || r->carDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) return;
+    if (!r) return;
+    if (r->carDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) {
+        r->capacityDrops.carDraws++;
+        return;
+    }
     SceneGPUCarDrawCmd *cmd = &r->carDraws[r->carDrawCount++];
     cmd->vertBuf    = vertBuf;
     cmd->idxBuf     = idxBuf;
@@ -6032,7 +6504,11 @@ void scene_render_gpu_queue_car_shadow_draw(SceneRendererGPU *r,
                                             int idxCount,
                                             const float mvp[16])
 {
-    if (!r || r->carShadowDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) return;
+    if (!r) return;
+    if (r->carShadowDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) {
+        r->capacityDrops.carShadowDraws++;
+        return;
+    }
     SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[r->carShadowDrawCount++];
     cmd->vertBuf    = vertBuf;
     cmd->idxBuf     = idxBuf;
