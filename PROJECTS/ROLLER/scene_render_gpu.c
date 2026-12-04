@@ -135,8 +135,38 @@ static void save_picked_texture_png(const SceneGPUTextureSlot *slot, int surfIdx
  * -------------------------------------------------------------------------- */
 typedef enum { SCENE_GPU_DRAW_OPAQUE = 0, SCENE_GPU_DRAW_BLEND, SCENE_GPU_DRAW_BUILDING, SCENE_GPU_DRAW_BF_BUILDING, SCENE_GPU_DRAW_SIGN, SCENE_GPU_DRAW_SIGN_BK, SCENE_GPU_DRAW_TREE, SCENE_GPU_DRAW_WALL, SCENE_GPU_DRAW_BF_WALL, SCENE_GPU_DRAW_SHADOW, SCENE_GPU_DRAW_TRACK_DARKEN } SceneGPUDrawKind;
 
+/* Sort key that names a draw command's texture by its source and the game's
+ * own numbers, so it is the same on every launch (the SDL_GPUTexture pointer
+ * is not). Layout: source in bits 16-23, owner in bits 8-15, index in bits
+ * 0-7. Each texture a world quad can use has exactly one key and each key one
+ * texture, so grouping by key groups by texture. */
+typedef enum {
+    SCENE_GPU_TEX_KEY_TILE  = 1, /* owner: texture bank, index: tile number */
+    SCENE_GPU_TEX_KEY_PAIR  = 2, /* owner: texture bank, index: first tile of the pair */
+    SCENE_GPU_TEX_KEY_SHADE = 3, /* owner: 0, index: shade level */
+    SCENE_GPU_TEX_KEY_FLAT  = 4, /* owner: 0, index: palette colour index */
+} SceneGPUTextureKeySource;
+
+static uint32_t scene_gpu_texture_sort_key(SceneGPUTextureKeySource source, int owner, int index)
+{
+    return ((uint32_t)source << 16) | ((uint32_t)(owner & 0xFF) << 8) | (uint32_t)(index & 0xFF);
+}
+
+/* Owner number of a texture bank in the sort key: the game's texture number
+ * (tex_idx, for example 0 track, 1-16 car textures, 17 buildings, 18 cargen)
+ * when it is in the 0-31 range, where scene_render_gpu_load_texture keeps at
+ * most one loaded bank per number (it frees the old bank first). Any other
+ * tex_idx falls back to 32 plus the slot index, which is unique but depends
+ * on the load order. */
+static int scene_gpu_texture_bank_sort_owner(const SceneGPUTextureSlot *slot, int slotIdx)
+{
+    if (slot->tex_idx >= 0 && slot->tex_idx < 32) return slot->tex_idx;
+    return 32 + slotIdx;
+}
+
 typedef struct {
     SDL_GPUTexture  *texture;
+    uint32_t         textureSortKey; /* scene_gpu_texture_sort_key of texture */
     int              vertexStart;
     int              vertexCount;
     SceneGPUDrawKind kind;
@@ -2303,8 +2333,14 @@ static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount)
 /* BLEND relies on its queued order for correct back-to-front alpha
  * compositing; SHADOW is drawn through its own dedicated loop already (not
  * draw_cmd_kind), included here defensively in case that ever changes. Every
- * other kind is opaque-with-proper-depth-test, so any draw order inside the
- * kind produces the same correct result -- safe to reorder by texture. */
+ * other kind is opaque and depth tested, so it is reordered by texture. That
+ * is not free of visible effect: where two surfaces of one kind tie in depth
+ * (a LESS compare keeps the first one drawn, LESS_OR_EQUAL the last) or
+ * overlap without writing depth (make_tree_pipeline: no depth write, so the
+ * last tree drawn wins where two trees overlap), the order inside the kind
+ * decides which one shows. compare_draw_order
+ * therefore uses a fixed order that does not change between launches; that
+ * order is a choice, not something the original renderer prescribes. */
 static bool draw_kind_is_order_sensitive(SceneGPUDrawKind kind)
 {
     return kind == SCENE_GPU_DRAW_BLEND || kind == SCENE_GPU_DRAW_SHADOW;
@@ -2321,19 +2357,24 @@ static int compare_draw_order(const void *pa, const void *pb)
     const SceneGPUDrawCmd *b = &s_drawOrderSortCtx->drawCmds[ib];
     if (a->kind != b->kind) return (int)a->kind - (int)b->kind;
     if (!draw_kind_is_order_sensitive(a->kind)) {
-        uintptr_t ta = (uintptr_t)a->texture, tb = (uintptr_t)b->texture;
-        if (ta != tb) return (ta < tb) ? -1 : 1;
+        /* Stable key, never the texture pointer: GPU texture addresses
+         * change between launches, and so would the winner of a depth tie. */
+        uint32_t ka = a->textureSortKey, kb = b->textureSortKey;
+        if (ka != kb) return (ka < kb) ? -1 : 1;
         /* draw_cmd_kind also rebinds when forceNearest changes (different
          * sampler), so group by it too -- otherwise same-texture commands
          * with mixed forceNearest can still alternate instead of grouping,
          * causing avoidable rebinds within a texture run. */
         if (a->forceNearest != b->forceNearest) return a->forceNearest ? 1 : -1;
     }
-    return ia - ib; /* stable fallback: preserve original queue order */
+    /* Total order: equal keys keep their queue order, so the result never
+     * depends on how qsort treats equal elements. */
+    return ia - ib;
 }
 
 /* Fills and sorts a draw-command index array (grouped by kind, then by
- * texture within reorderable kinds) so that draw_cmd_kind's per-kind scan
+ * textureSortKey and forceNearest within reorderable kinds, then by queue
+ * index) so that draw_cmd_kind's per-kind scan
  * encounters same-texture commands adjacently far more often -- track tiles
  * vary constantly chunk-to-chunk in queue order, which is what limited the
  * existing same-texture/mvp queue-time batching in
@@ -2393,11 +2434,12 @@ static void repack_draw_order(SceneRendererGPU *r, int *order)
             r->repackDrawCmds[outCmd-1].vertexCount += cmd->vertexCount;
         } else {
             r->repackDrawCmds[outCmd] = (SceneGPUDrawCmd){
-                .texture      = cmd->texture,
-                .vertexStart  = outVert,
-                .vertexCount  = cmd->vertexCount,
-                .kind         = cmd->kind,
-                .forceNearest = cmd->forceNearest,
+                .texture        = cmd->texture,
+                .textureSortKey = cmd->textureSortKey,
+                .vertexStart    = outVert,
+                .vertexCount    = cmd->vertexCount,
+                .kind           = cmd->kind,
+                .forceNearest   = cmd->forceNearest,
             };
             outCmd++;
         }
@@ -5494,6 +5536,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
 
     SceneGPUTextureSlot *slot = NULL;
     SDL_GPUTexture *gpuTex    = NULL;
+    uint32_t gpuTexSortKey    = 0; /* set together with every gpuTex choice below */
     if (texture > 0 && texture < SCENE_GPU_MAX_TEXTURE_SLOTS &&
         r->texSlots[texture].in_use) {
         slot = &r->texSlots[texture];
@@ -5620,12 +5663,14 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
     bool wallFrontFacing = true;
 
     if (slot) {
+        int bankOwner = scene_gpu_texture_bank_sort_owner(slot, (int)texture);
         /* Wall surfaces use the pair texture (tile N + tile N+1 side by side).
          * Fall back to the single tile if no pair was created (last-column tile). */
         if (isWall && wallFrontFacing && surfIdx >= 0 && surfIdx < slot->numTiles
-                   && slot->pairTextures[surfIdx])
+                   && slot->pairTextures[surfIdx]) {
             gpuTex = slot->pairTextures[surfIdx];
-        else {
+            gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_PAIR, bankOwner, surfIdx);
+        } else {
             if (isWall && wallFrontFacing && surfIdx >= 0 && surfIdx < slot->numTiles
                        && !slot->pairTextures[surfIdx]) {
                 /* PAIR-MISS: fires when a wall surface expects a pair texture but the
@@ -5641,8 +5686,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
                             (double)verts[0].x, (double)verts[0].y, (double)verts[0].z);
                 }
             }
-            if (surfIdx >= 0 && surfIdx < slot->numTiles)
+            if (surfIdx >= 0 && surfIdx < slot->numTiles) {
                 gpuTex = slot->tileTextures[surfIdx];
+                gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_TILE, bankOwner, surfIdx);
+            }
         }
     }
 
@@ -5689,11 +5736,13 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
             if (shadeLevel < 0) shadeLevel = 0;
             if (shadeLevel >= SCENE_GPU_SHADE_LEVELS) shadeLevel = SCENE_GPU_SHADE_LEVELS - 1;
             gpuTex = r->shadeLevelTex[shadeLevel];
+            gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_SHADE, 0, shadeLevel);
             isTrackDarken = true;
             if (!gpuTex) return;
         } else {
             int colorIdx = surfaceFlags & SURFACE_MASK_TEXTURE_INDEX;
             gpuTex = get_flat_color_texture(r, colorIdx);
+            gpuTexSortKey = scene_gpu_texture_sort_key(SCENE_GPU_TEX_KEY_FLAT, 0, colorIdx);
             if (!gpuTex) return;
         }
         isFlatColor = true;
@@ -6013,11 +6062,12 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
     } else {
         SceneGPUDrawCmd *cmd = &r->drawCmds[r->drawCmdCount++];
         *cmd = (SceneGPUDrawCmd){
-            .texture      = gpuTex,
-            .vertexStart  = base,
-            .vertexCount  = 6,
-            .kind         = kind,
-            .forceNearest = isCloud,
+            .texture        = gpuTex,
+            .textureSortKey = gpuTexSortKey,
+            .vertexStart    = base,
+            .vertexCount    = 6,
+            .kind           = kind,
+            .forceNearest   = isCloud,
         };
     }
     r->vertexCount += 6;
