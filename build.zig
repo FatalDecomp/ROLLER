@@ -219,6 +219,7 @@ pub fn build(b: *std.Build) void {
                 "PROJECTS/ROLLER/scene_render_gpu_uv.c",
                 "PROJECTS/ROLLER/scene_render_gpu_quads.c",
                 "PROJECTS/ROLLER/scene_render_gpu_particles.c",
+                "PROJECTS/ROLLER/scene_render_gpu_passes.c",
             },
         });
         exe_mod.addCSourceFiles(.{
