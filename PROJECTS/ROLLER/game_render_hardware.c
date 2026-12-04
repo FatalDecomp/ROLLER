@@ -1838,6 +1838,14 @@ static float smoke_ndc_depth(float z, bool mayte)
     return ndcZ;
 }
 
+/* One live particle of a car in front of the near plane: its CarSpray slot,
+ * camera-space centre and SW draw-order key. */
+typedef struct {
+    int   slot;
+    float vx, vy, camZ;
+    float key;
+} GRHWSmokeItem;
+
 /* Draw smoke/spray particles for a car using proper 3D perspective projection.
  * In the SW path this is handled inside DisplayCarWithPose (car.c ~1762).
  * In GPU mode DisplayCarWithPose does not run, so we call this separately. */
@@ -1899,6 +1907,13 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
      * size at that depth. */
     double pixToFv = (64.0 / (double)scr_size) / (double)VIEWDIST;
 
+    /* Camera-space centre of every live particle in front of the near plane,
+     * kept in draw order: back to front by SW's CarZOrder key (view depth,
+     * minus 32768 for explosions so they come last), as DisplayCarWithPose
+     * sorts them (carZcmp). Equal keys keep slot order. Particles write no
+     * depth on the GPU, so this order decides how one car's tiles overlap. */
+    GRHWSmokeItem items[32];
+    int itemCount = 0;
     for (int i = 0; i < 32; i++) {
         tCarSpray *p = &pSprayArray[i];
         if (p->iLifeTime <= 0) continue;
@@ -1921,6 +1936,21 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
         float vy = (float)(dx * vk2 + dy * vk5 + dz * vk8);
         float camZ = (float)(dx * vk3 + dy * vk6 + dz * vk9);
         if (camZ <= SCENE_GPU_NEAR) continue;
+
+        GRHWSmokeItem item = { i, vx, vy, camZ,
+                               (uint8)p->iType == 2 ? camZ + -32768.0f : camZ };
+        int at = itemCount++;
+        while (at > 0 && items[at - 1].key < item.key) {
+            items[at] = items[at - 1];
+            at--;
+        }
+        items[at] = item;
+    }
+
+    for (int n = 0; n < itemCount; n++) {
+        tCarSpray *p = &pSprayArray[items[n].slot];
+        float px = p->position.fX, py = p->position.fY, pz = p->position.fZ;
+        float vx = items[n].vx, vy = items[n].vy, camZ = items[n].camZ;
 
         float invZ = 1.0f / camZ;
         int sx = hw_d2i((double)VIEWDIST * vx * invZ + xbase) * scr_size >> 6;
