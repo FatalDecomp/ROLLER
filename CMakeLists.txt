@@ -124,6 +124,7 @@ set(ROLLER_GAME_NATIVE_SOURCES
     PROJECTS/ROLLER/scene_render_gpu_pipelines.c
     PROJECTS/ROLLER/scene_render_gpu_debug.c
     PROJECTS/ROLLER/scene_render_gpu_textures.c
+    PROJECTS/ROLLER/scene_render_gpu_uv.c
     PROJECTS/ROLLER/rollercomms.c)
 
 set(ROLLER_GAME_WEB_SOURCES

@@ -599,4 +599,54 @@ void scene_gpu_debug_stats_add_capacity_drops(SceneRendererGPU *r);
  * DROPS lines every 60th call. */
 void scene_gpu_debug_render_stats(SceneRendererGPU *r);
 
+/* --------------------------------------------------------------------------
+ * UV rules (scene_render_gpu_uv.c)
+ * -------------------------------------------------------------------------- */
+
+/* One function per UV case of scene_render_gpu_quad_world_legacy. Each fills
+ * cu[4]/cv[4] (uMaxN and vMaxN are the far-edge U and V that the caller
+ * computes from the tile size) and writes diag only when it is not NULL. */
+
+/* Pair texture, X-facing case. Returns true when the quad is drawn as
+ * triangles (0,1,2) and (0,2,3), false for (1,2,3) and (1,3,0). */
+bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                       int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                       bool isBuilding, bool flipH, float uMaxN, float vMaxN,
+                       float cu[4], float cv[4], SceneGPUUVDiag *diag);
+
+/* Pair texture, Z-facing case. Reads the camera in r and the global
+ * backwards (drawtrk3.c). */
+void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                       int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                       bool isBuilding, bool flipH, float uMaxN, float vMaxN,
+                       float cu[4], float cv[4], SceneGPUUVDiag *diag);
+
+/* Cloud quad: fixed by vertex index. */
+void compute_uv_cloud(int surfaceFlags, bool flipH, float uMaxN, float vMaxN,
+                      float cu[4], float cv[4]);
+
+/* Building: fixed by vertex index, FLIP_VERT ignored. */
+void compute_uv_building(const SceneRenderVertex verts[4], int surfaceFlags,
+                         SceneTextureHandle texture, int surfIdx,
+                         bool flipH, float uMaxN, float vMaxN,
+                         float cu[4], float cv[4], SceneGPUUVDiag *diag);
+
+/* Roadside sign or advert: fixed by vertex index, FLIP_VERT honoured. */
+void compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
+                     SceneTextureHandle texture, int surfIdx,
+                     bool flipH, float uMaxN, float vMaxN,
+                     float cu[4], float cv[4], SceneGPUUVDiag *diag);
+
+/* Wall whose tile has no pair texture: single-tile fallback. */
+void compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfaceFlags,
+                              SceneTextureHandle texture, int surfIdx,
+                              bool flipH, float uMaxN, float vMaxN,
+                              float cu[4], float cv[4], SceneGPUUVDiag *diag);
+
+/* General track surface (road, ground, barriers, fences and the rest). */
+void compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                    int surfaceFlags, SceneTextureHandle texture, int surfIdx,
+                    bool flipH, float uMaxN, float vMaxN,
+                    float cu[4], float cv[4], SceneGPUUVDiag *diag);
+
 #endif /* SCENE_RENDER_GPU_INTERNAL_H */
