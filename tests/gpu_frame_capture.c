@@ -16,6 +16,13 @@
  *                     [--views FILE] [--no-auto] [--self-check]
  */
 
+/* The build defines ROLLER_EDITOR_CORE for this tool. It is defined here too so
+ * the file also compiles on its own: 3d.h declares main() with another
+ * signature unless it is defined. */
+#ifndef ROLLER_EDITOR_CORE
+#define ROLLER_EDITOR_CORE 1
+#endif
+
 #include "3d.h"
 #include "editor_api.h"
 #include "editor_helpers.h"
@@ -208,7 +215,7 @@ static bool capture_parse_track_list(tCaptureContext *pContext,
 
     snprintf(szCopy, sizeof(szCopy), "%s", szList);
     memset(pContext->abTrack, 0, sizeof(pContext->abTrack));
-    for (char *pToken = SDL_strtok_r(szCopy, ",", &pSave); pToken;
+    for (const char *pToken = SDL_strtok_r(szCopy, ",", &pSave); pToken;
          pToken = SDL_strtok_r(NULL, ",", &pSave)) {
         int iTrack = capture_parse_track(pToken);
         if (iTrack < 0) {
@@ -229,7 +236,7 @@ static bool capture_parse_profile_list(tCaptureContext *pContext,
 
     snprintf(szCopy, sizeof(szCopy), "%s", szList);
     memset(pContext->abProfile, 0, sizeof(pContext->abProfile));
-    for (char *pToken = SDL_strtok_r(szCopy, ",", &pSave); pToken;
+    for (const char *pToken = SDL_strtok_r(szCopy, ",", &pSave); pToken;
          pToken = SDL_strtok_r(NULL, ",", &pSave)) {
         bool bFound = false;
         for (size_t i = 0; i < CAPTURE_PROFILE_COUNT; ++i) {
