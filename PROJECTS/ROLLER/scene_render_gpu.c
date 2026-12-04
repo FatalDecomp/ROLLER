@@ -415,7 +415,7 @@ struct SceneRendererGPU {
     SDL_GPUTransferBuffer   *particleVertXfer;
     SceneGPUParticleVertex  *particleVerts;  /* CPU-side accumulation buffer */
     int                      particleVertCount;
-    float                    particleNdcZ;   /* depth for next screen_quad_flat call */
+    float                    particleNdcZ;   /* depth for the next screen_quad_* call only */
     float                    particleNdcZv[4]; /* per-vertex depth override (v0..v3) */
     bool                     useParticleNdcZv; /* true = use particleNdcZv instead of particleNdcZ */
 
@@ -2048,28 +2048,45 @@ static struct { bool active; int surfIdx; int surfaceFlags; char path[8]; float 
                 float onx[4], ony[4]; bool ovalid[4]; } s_clickHit;
 static bool s_clickWasPending;
 
+/* A particle depth set by scene_render_gpu_set_particle_ndcz(_pervertex)
+ * belongs to the next screen quad only. Once that quad is queued or dropped,
+ * the depth goes back to 0 (near plane), so a quad whose caller sets no depth
+ * (draw_smoke's in-car smoke, the replay panel boxes) draws over the 3D scene
+ * like the SW overlay does, instead of reusing the depth of whatever quad came
+ * before it (issue #322). */
+static void consume_particle_depth(SceneRendererGPU *r)
+{
+    r->particleNdcZ     = 0.0f;
+    r->useParticleNdcZv = false;
+}
+
 void scene_render_gpu_screen_quad_flat(SceneRendererGPU *r,
                                        const float ndcX[4], const float ndcY[4],
                                        float cr, float cg, float cb, float ca)
 {
-    if (!r || !r->particleVerts) return;
-    if (r->particleVertCount + 6 > SCENE_GPU_MAX_PARTICLE_VERTS) return;
-    SceneGPUParticleVertex *v = r->particleVerts + r->particleVertCount;
-    /* Two triangles (v0,v1,v2) and (v0,v2,v3) covering the quad. */
-    static const int idx[6] = {0, 1, 2, 0, 2, 3};
-    bool perZ = r->useParticleNdcZv;
-    for (int i = 0; i < 6; i++) {
-        int k = idx[i];
-        float z = perZ ? r->particleNdcZv[k] : r->particleNdcZ;
-        v[i] = (SceneGPUParticleVertex){ndcX[k], ndcY[k], z, cr, cg, cb, ca};
+    if (!r) return;
+    if (r->particleVerts && r->particleVertCount + 6 <= SCENE_GPU_MAX_PARTICLE_VERTS) {
+        SceneGPUParticleVertex *v = r->particleVerts + r->particleVertCount;
+        /* Two triangles (v0,v1,v2) and (v0,v2,v3) covering the quad. */
+        static const int idx[6] = {0, 1, 2, 0, 2, 3};
+        bool perZ = r->useParticleNdcZv;
+        for (int i = 0; i < 6; i++) {
+            int k = idx[i];
+            float z = perZ ? r->particleNdcZv[k] : r->particleNdcZ;
+            v[i] = (SceneGPUParticleVertex){ndcX[k], ndcY[k], z, cr, cg, cb, ca};
+        }
+        r->particleVertCount += 6;
     }
-    r->particleVertCount += 6;
-    r->useParticleNdcZv = false;
+    /* Queued or dropped (buffer full), the quad has used its depth. */
+    consume_particle_depth(r);
 }
 
 void scene_render_gpu_set_particle_ndcz(SceneRendererGPU *r, float ndcZ)
 {
-    if (r) r->particleNdcZ = ndcZ;
+    if (!r) return;
+    r->particleNdcZ     = ndcZ;
+    /* The flat depth replaces any per-vertex depth that no quad consumed. */
+    r->useParticleNdcZv = false;
 }
 
 void scene_render_gpu_set_particle_ndcz_pervertex(SceneRendererGPU *r, const float ndcZ[4])
@@ -2145,7 +2162,10 @@ bool scene_render_gpu_screen_quad_textured(SceneRendererGPU *r,
     }
     r->texParticleVertCount              += 6;
     r->texParticleRanges[ri].count       += 6;
-    r->useParticleNdcZv = false;
+    /* Consumed on success only. On a false return the depth stays set:
+     * game_render_quad_screen then queues the same quad through
+     * scene_render_gpu_screen_quad_flat, which must use it. */
+    consume_particle_depth(r);
     return true;
 }
 

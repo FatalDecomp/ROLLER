@@ -184,18 +184,23 @@ bool scene_render_gpu_project_to_ndc(const SceneRendererGPU *r,
  * ndcX[4], ndcY[4]: NDC coordinates of the four corners (v0=top-right, v1=top-left,
  * v2=bottom-left, v3=bottom-right; same winding as tPolyParams SW quads).
  * cr/cg/cb/ca: linear RGBA colour [0..1].
- * Uses the current particleNdcZ set by scene_render_gpu_set_particle_ndcz. */
+ * Uses the depth set by scene_render_gpu_set_particle_ndcz(_pervertex), 0 if none
+ * was set, then resets it to 0, also when the quad is dropped (buffer full). */
 void scene_render_gpu_screen_quad_flat(SceneRendererGPU *r,
                                        const float ndcX[4], const float ndcY[4],
                                        float cr, float cg, float cb, float ca);
 
-/* Set the per-particle NDC depth used by subsequent screen_quad_* calls.
- * 0.0 = near plane (always passes depth test). Reset to 0 each begin_frame. */
+/* Set the NDC depth for the NEXT screen_quad_* call only. Applies to one quad:
+ * a caller that wants a depth sets it right before each quad. Afterwards the
+ * depth is 0 again (near plane, always passes the depth test). Also clears a
+ * per-vertex depth that no quad has consumed. Reset to 0 each begin_frame. */
 void scene_render_gpu_set_particle_ndcz(SceneRendererGPU *r, float ndcZ);
 
 /* Set per-vertex NDC depth for the NEXT screen_quad_* call only (v0..v3 order).
- * Consumed and cleared after a single call. Use for elongated trails where head
- * and tail are at different camera depths to avoid Z-fighting through walls. */
+ * Applies to one quad, like scene_render_gpu_set_particle_ndcz, and takes
+ * precedence over it when both are set before that quad. Use for elongated
+ * trails where head and tail are at different camera depths to avoid
+ * Z-fighting through walls. */
 void scene_render_gpu_set_particle_ndcz_pervertex(SceneRendererGPU *r, const float ndcZ[4]);
 
 /* Return the GPU texture for tile_idx within slot tex_idx, or NULL if out of range. */
@@ -214,8 +219,10 @@ SDL_GPUTexture *scene_render_gpu_get_flat_color_texture(SceneRendererGPU *r, int
 SDL_GPUTexture *scene_render_gpu_get_particle_tile_texture(SceneRendererGPU *r, int tex_idx, int tile_idx);
 
 /* Accumulate a textured particle quad for this frame (depth-tested via particleNdcZ).
- * Returns true if accepted, false if the frame's texture slot is already taken by a
- * different texture — caller should fall through to SW in that case. */
+ * Returns true if accepted; the depth set for it is then reset to 0. Returns false
+ * when the vertex buffer or the texture range table is full or tex is NULL; the
+ * depth then stays set, so a caller's fallback quad (game_render_quad_screen draws
+ * the same quad through screen_quad_flat) still uses it. */
 bool scene_render_gpu_screen_quad_textured(SceneRendererGPU *r,
                                            const float ndcX[4], const float ndcY[4],
                                            SDL_GPUTexture *tex,
