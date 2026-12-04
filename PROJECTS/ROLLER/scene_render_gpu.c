@@ -209,7 +209,7 @@ struct SceneRendererGPU {
     SDL_GPUGraphicsPipeline *signBkPipeline;        /* same + CULL_NONE: gen BK BF sign content (MSAA fallback) */
     SDL_GPUGraphicsPipeline *signDepthPipeline;     /* COMPARE_ALWAYS + no depth write + CULL_BACK + depth-check shader */
     SDL_GPUGraphicsPipeline *signBkDepthPipeline;   /* same + CULL_NONE */
-    SDL_GPUGraphicsPipeline *treePipeline;          /* COMPARE_ALWAYS + no depth write + CULL_NONE: tree billboards always visible */
+    SDL_GPUGraphicsPipeline *treePipeline;          /* LESS_OR_EQUAL + no depth write + CULL_NONE: tree billboards (bias factors set, bias not enabled) */
     SDL_GPUGraphicsPipeline *wallPipeline;     /* sfBl + LESS_OR_EQUAL; for TEXTURE_PAIR surfaces */
     SDL_GPUGraphicsPipeline *bfWallPipeline;  /* like wallPipeline + small depth bias; for TEXTURE_PAIR|FLIP_BACKFACE surfaces coplanar with adjacent walls */
     SDL_GPUGraphicsPipeline *shadowPipeline;   /* blend + LESS_OR_EQUAL + no depth write + large bias; for car shadow quads coplanar with road */
@@ -2951,15 +2951,11 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
      * an acceptable simplification for this secondary, lower-detail view. */
     if (r->signPipeline)   { SDL_BindGPUGraphicsPipeline(rp, r->signPipeline);   draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_SIGN); }
     if (r->signBkPipeline) { SDL_BindGPUGraphicsPipeline(rp, r->signBkPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_SIGN_BK); }
-    if (r->treePipeline)   { SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);   draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE); }
-    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
-     * divider walls) -- must run after opaque/wall/building/sign/tree so there's
-     * real colour underneath to darken; see trackDarkenPipeline comment. */
-    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
-    if (trackDarkenPipeline) { SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN); }
-    if (r->blendPipeline)  { SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);  draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND); }
 
-    /* Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
+    /* Cars come before TREE, TRACK_DARKEN and BLEND, as in the main pass (see
+     * the comment there).
+     *
+     * Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
      * so a body drawn afterwards paints over it, whatever depth bias the shadow
      * pipeline uses. */
     if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
@@ -2997,6 +2993,19 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
             SDL_DrawGPUIndexedPrimitives(rp, (Uint32)cmd->idxCount, 1, (Uint32)cmd->firstIndex, 0, 0);
         }
     }
+
+    /* Restore the scene vertex buffer and the shared view VP after the car
+     * loops' own bindings, before resuming SceneGPUDrawCmd draws. */
+    SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
+    SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
+
+    if (r->treePipeline)   { SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);   draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE); }
+    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
+     * divider walls) -- must run after opaque/wall/building/sign/cars/tree so
+     * there's real colour underneath to darken; see trackDarkenPipeline comment. */
+    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
+    if (trackDarkenPipeline) { SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN); }
+    if (r->blendPipeline)  { SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);  draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND); }
 
     if (r->shadowPipeline && r->drawCmdCount > 0) {
         SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);  /* restore scene vertex buffer */
@@ -3650,12 +3659,12 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
     scene_render_gpu_build_vp(r, viewVP);
     SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
 
-    /* Draw order: OPAQUE → WALL → BUILDING → TREE → TRACK_DARKEN → BLEND →
-     * CARS → shadows → PARTICLES → SIGN (last, in its own post-copy pass).
+    /* Draw order: OPAQUE → WALL → BUILDING → car shadows → CARS → TREE →
+     * TRACK_DARKEN → BLEND → PARTICLES → SIGN (last, in its own post-copy pass).
      * Opaque and wall establish the depth buffer for solid track geometry.
      * Building polygons follow (LESS_OR_EQUAL + small bias for coplanar decals).
-     * Everything else that needs to test against real scene depth (trees,
-     * track-darken, translucent blend, cars, shadows, particles) draws next,
+     * Everything else that needs to test against real scene depth (car
+     * shadows, cars, trees, track-darken, translucent blend, particles) draws next,
      * all still inside this one continuous render pass -- see #258 below for
      * why cars in particular must never cross the sign depth-copy's pass
      * boundary. Signs come last of all, in their own pass, so the full depth
@@ -3680,24 +3689,14 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         SDL_BindGPUGraphicsPipeline(rp, r->bfBuildingPipeline);
         draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BF_BUILDING);
     }
-    if (r->treePipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);
-        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE);
-    }
-    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
-     * divider walls) -- must run after opaque/wall/building/tree so there's
-     * real colour underneath to darken; see trackDarkenPipeline comment. */
-    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
-    if (trackDarkenPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline);
-        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN);
-    }
-    if (r->blendPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);
-        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND);
-    }
 
-    /* Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
+    /* Cars come before TREE, TRACK_DARKEN and BLEND: those three test depth
+     * but write none, so a car drawn after them painted over any of them that
+     * lies in front of it. Drawn first, the car's depth makes a nearer tree,
+     * glass or blend surface draw over the car (as the software renderer's
+     * back-to-front order does) and a farther one fail the depth test.
+     *
+     * Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
      * so a body drawn afterwards paints over it, whatever depth bias the shadow
      * pipeline uses. */
     if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
@@ -3734,6 +3733,29 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
             SDL_BindGPUFragmentSamplers(rp, 0, &tsb, 1);
             SDL_DrawGPUIndexedPrimitives(rp, (Uint32)cmd->idxCount, 1, (Uint32)cmd->firstIndex, 0, 0);
         }
+    }
+
+    /* The car loops above bound their own vertex buffers and pushed per-object
+     * MVPs into the same uniform slot: restore the scene vertex buffer and the
+     * shared view VP before resuming SceneGPUDrawCmd draws. */
+    SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);
+    SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
+
+    if (r->treePipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->treePipeline);
+        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TREE);
+    }
+    /* Multiply-blend darken pass for TRANSPARENT non-textured track quads (glass/
+     * divider walls) -- must run after opaque/wall/building/cars/tree so there's
+     * real colour underneath to darken; see trackDarkenPipeline comment. */
+    SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
+    if (trackDarkenPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline);
+        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN);
+    }
+    if (r->blendPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);
+        draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND);
     }
 
     /* Road shadow pass: drawn after car mesh so the car's written depth masks the
