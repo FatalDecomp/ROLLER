@@ -107,10 +107,6 @@ typedef struct {
     SDL_GPUTexture *tileTextures[SCENE_GPU_MAX_TILES_PER_SLOT];
     /* pairTextures[n] = [tile n | tile n+1]; NULL when n is the last tile. */
     SDL_GPUTexture *pairTextures[SCENE_GPU_MAX_TILES_PER_SLOT];
-    /* particleTileTextures: white-patched variant where palette index 0 maps to opaque white
-     * (only populated for tex_idx 18 / cargen); used by the screen-space particle path so that
-     * smoke/fire quads receive the correct vertex-colour tint via (texture × vertex_colour). */
-    SDL_GPUTexture *particleTileTextures[SCENE_GPU_MAX_TILES_PER_SLOT];
     int             numTiles;
     int             tileSize;   /* 32 for SVGA, 64 for VGA */
     int             tilesPerRow;
@@ -120,7 +116,8 @@ typedef struct {
     /* Persistent copy of the full converted atlas (RGBA, tightly packed,
      * atlasWidth*atlasHeight*4 bytes) -- kept alive for on-demand PNG export
      * of whatever tile/pair is currently picked (see g_bSaveTexOnPick).
-     * Owned by this slot; freed in scene_render_gpu_free_texture. */
+     * Owned by this slot; freed in scene_render_gpu_free_texture and
+     * scene_render_gpu_destroy. */
     uint8          *atlasRgbaCopy;
     int             atlasWidth;
     int             atlasHeight;
@@ -1985,9 +1982,9 @@ void scene_render_gpu_destroy(SceneRendererGPU *r)
                 SDL_ReleaseGPUTexture(r->device, r->texSlots[i].tileTextures[t]);
             if (r->texSlots[i].pairTextures[t])
                 SDL_ReleaseGPUTexture(r->device, r->texSlots[i].pairTextures[t]);
-            if (r->texSlots[i].particleTileTextures[t])
-                SDL_ReleaseGPUTexture(r->device, r->texSlots[i].particleTileTextures[t]);
         }
+        free(r->texSlots[i].atlasRgbaCopy);
+        r->texSlots[i].atlasRgbaCopy = NULL;
     }
     for (int i = 0; i < 256; i++) {
         if (r->flatColorCache[i])
@@ -2140,17 +2137,12 @@ SDL_GPUTexture *scene_render_gpu_get_tile_texture(SceneRendererGPU *r, int tex_i
     return s->tileTextures[tile_idx];
 }
 
-/* Returns the particle-variant tile texture for tex_idx's slot (tex_idx 18 only).
- * Falls back to the normal tile when absent. */
+/* Returns the tile texture used by the screen-space particle path. There is no
+ * separate particle variant: this is the same texture as
+ * scene_render_gpu_get_tile_texture (same texels, palette index 0 included). */
 SDL_GPUTexture *scene_render_gpu_get_particle_tile_texture(SceneRendererGPU *r, int tex_idx, int tile_idx)
 {
-    if (!r || tex_idx < 0 || tex_idx >= 32) return NULL;
-    SceneTextureHandle slotHandle = r->texIdxToHandle[tex_idx];
-    if (slotHandle == SCENE_TEXTURE_HANDLE_INVALID) return NULL;
-    const SceneGPUTextureSlot *s = &r->texSlots[slotHandle];
-    if (!s->in_use || tile_idx < 0 || tile_idx >= s->numTiles) return NULL;
-    if (s->particleTileTextures[tile_idx]) return s->particleTileTextures[tile_idx];
-    return s->tileTextures[tile_idx];
+    return scene_render_gpu_get_tile_texture(r, tex_idx, tile_idx);
 }
 
 /* Accumulate a textured particle quad for this frame.
@@ -4333,8 +4325,8 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
         s->in_use = 0; free(tileRgba); free(atlasRgba); s->atlasRgbaCopy = NULL;
         return SCENE_TEXTURE_HANDLE_INVALID;
     }
-    /* Max TBs: numTiles (tiles) + 2*(numTiles-1) (pairs + flipped) + numTiles (particle tiles) <= 4*numTiles */
-    SDL_GPUTransferBuffer *tbs[SCENE_GPU_MAX_TILES_PER_SLOT * 4];
+    /* Max TBs: numTiles (tiles) + (numTiles-1) (pairs) < 2*numTiles */
+    SDL_GPUTransferBuffer *tbs[SCENE_GPU_MAX_TILES_PER_SLOT * 2];
     int nTbs = 0;
     bool uploadOk = true;
 
@@ -4363,39 +4355,6 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
     }
 
     free(tileRgba);
-
-    /* --- Particle tile textures (cargen / tex_idx 18 only) ---
-     * Identical to tileTextures but palette index 0 is forced to opaque white so that
-     * the particle shader's (texture × vertex_colour) multiply produces the vertex colour
-     * for those pixels.  SW's POLYTEX substitutes index 0 with the car's runtime colour;
-     * this is the closest GPU equivalent for smoke/fire quads. */
-    if (tex_idx == 18 && uploadOk) {
-        uint8 *ptRgba = malloc((size_t)(tileSize * tileSize * 4));
-        if (ptRgba) {
-            for (int t = 0; t < numTiles && uploadOk; t++) {
-                int col = t % tilesPerRow;
-                int row = t / tilesPerRow;
-                for (int y = 0; y < tileSize; y++) {
-                    int srcRow = row * tileSize + y;
-                    for (int x = 0; x < tileSize; x++) {
-                        int atlasIdx = srcRow * width + col * tileSize + x;
-                        int srcOff   = atlasIdx * 4;
-                        int dstOff   = (y * tileSize + x) * 4;
-                        ptRgba[dstOff+0] = atlasRgba[srcOff+0];
-                        ptRgba[dstOff+1] = atlasRgba[srcOff+1];
-                        ptRgba[dstOff+2] = atlasRgba[srcOff+2];
-                        ptRgba[dstOff+3] = atlasRgba[srcOff+3];
-                    }
-                }
-                SDL_GPUTexture *ptex = NULL;
-                SDL_GPUTransferBuffer *ptb = stage_rgba_upload(r->device, cp, ptRgba, tileSize, tileSize, &ptex);
-                if (!ptb) { uploadOk = false; break; }
-                tbs[nTbs++] = ptb;
-                s->particleTileTextures[t] = ptex;
-            }
-            free(ptRgba);
-        }
-    }
 
     /* --- Pair textures: tile N (left) + tile N+1 (right), used for walls ---
      * SW's polyt reads both tiles through a SINGLE base pointer (tile N's own
@@ -4470,7 +4429,7 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
 
     /* Generate mipmaps in small batches, each its own command buffer submit,
      * instead of every texture in the slot crammed into one submit. A single
-     * slot can have up to ~3*256 textures (tiles + particle tiles + pairs)
+     * slot can have up to ~2*256 textures (tiles + pairs)
      * needing mipmaps -- too many separate command buffer submits overloads
      * some Android GPU drivers, but cramming hundreds of
      * SDL_GenerateMipmapsForGPUTexture calls into a SINGLE submit risks the
@@ -4480,12 +4439,10 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
      * in submission order, so the base-level pixel data is already resident
      * by the time these run. */
     if (uploadOk && mip_level_count(tileSize, tileSize) > 1) {
-        SDL_GPUTexture *mipTexs[SCENE_GPU_MAX_TILES_PER_SLOT * 3];
+        SDL_GPUTexture *mipTexs[SCENE_GPU_MAX_TILES_PER_SLOT * 2];
         int nMipTexs = 0;
-        for (int t = 0; t < numTiles; t++) {
-            if (s->tileTextures[t])         mipTexs[nMipTexs++] = s->tileTextures[t];
-            if (s->particleTileTextures[t]) mipTexs[nMipTexs++] = s->particleTileTextures[t];
-        }
+        for (int t = 0; t < numTiles; t++)
+            if (s->tileTextures[t]) mipTexs[nMipTexs++] = s->tileTextures[t];
         for (int n = 0; n + 1 < numTiles; n++)
             if (s->pairTextures[n]) mipTexs[nMipTexs++] = s->pairTextures[n];
 
@@ -4522,7 +4479,6 @@ SceneTextureHandle scene_render_gpu_load_texture(SceneRendererGPU *r,
         for (int t = 0; t < numTiles; t++) {
             if (s->tileTextures[t])         { SDL_ReleaseGPUTexture(r->device, s->tileTextures[t]);         s->tileTextures[t]         = NULL; }
             if (s->pairTextures[t])         { SDL_ReleaseGPUTexture(r->device, s->pairTextures[t]);         s->pairTextures[t]         = NULL; }
-            if (s->particleTileTextures[t]) { SDL_ReleaseGPUTexture(r->device, s->particleTileTextures[t]); s->particleTileTextures[t] = NULL; }
         }
         s->in_use = 0;
         free(s->atlasRgbaCopy);

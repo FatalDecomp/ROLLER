@@ -214,8 +214,9 @@ SDL_GPUTexture *scene_render_gpu_get_tile_texture(SceneRendererGPU *r, int tex_i
  * opaque textured quad -- a flat quad queued earlier gets painted over. */
 SDL_GPUTexture *scene_render_gpu_get_flat_color_texture(SceneRendererGPU *r, int colorIdx);
 
-/* Return the particle-variant tile texture (palette index 0 = opaque white) for tile_idx.
- * Only cargen (tex_idx 18) has a particle variant; other slots fall back to the normal tile. */
+/* Return the tile texture the screen-space particle path uses for tile_idx within slot
+ * tex_idx. Same texture as scene_render_gpu_get_tile_texture (no separate particle
+ * variant, palette index 0 is not patched); NULL if out of range. */
 SDL_GPUTexture *scene_render_gpu_get_particle_tile_texture(SceneRendererGPU *r, int tex_idx, int tile_idx);
 
 /* Accumulate a textured particle quad for this frame (depth-tested via particleNdcZ).
