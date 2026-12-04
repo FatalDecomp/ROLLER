@@ -1632,8 +1632,8 @@ static SDL_GPUGraphicsPipeline *make_car_shadow_pipeline(SceneRendererGPU *r,
             .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
         },
         .multisample_state = { .sample_count = sc },
-        /* Drawn after car body: car-written depth blocks shadow on car surface.
-         * No depth write: preserve car body depth for subsequent passes. */
+        /* Drawn before the car bodies, which paint over it.
+         * No depth write: the shadow does not change the depth the bodies test against. */
         .depth_stencil_state = {
             .enable_depth_test  = true,
             .enable_depth_write = false,
@@ -2959,11 +2959,14 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     if (trackDarkenPipeline) { SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN); }
     if (r->blendPipeline)  { SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);  draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND); }
 
-    if (r->carDrawCount > 0 && r->carPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->carPipeline);
+    /* Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
+     * so a body drawn afterwards paints over it, whatever depth bias the shadow
+     * pipeline uses. */
+    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
-        for (int i = 0; i < r->carDrawCount; i++) {
-            SceneGPUCarDrawCmd *cmd = &r->carDraws[i];
+        for (int i = 0; i < r->carShadowDrawCount; i++) {
+            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
             if (!cmd->texture) continue;
             SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
             SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
@@ -2977,11 +2980,11 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
         }
     }
 
-    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
+    if (r->carDrawCount > 0 && r->carPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->carPipeline);
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
-        for (int i = 0; i < r->carShadowDrawCount; i++) {
-            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
+        for (int i = 0; i < r->carDrawCount; i++) {
+            SceneGPUCarDrawCmd *cmd = &r->carDraws[i];
             if (!cmd->texture) continue;
             SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
             SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
@@ -3694,11 +3697,14 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND);
     }
 
-    if (r->carDrawCount > 0 && r->carPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->carPipeline);
+    /* Car shadows are drawn BEFORE the car bodies: the shadow writes no depth,
+     * so a body drawn afterwards paints over it, whatever depth bias the shadow
+     * pipeline uses. */
+    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
-        for (int i = 0; i < r->carDrawCount; i++) {
-            SceneGPUCarDrawCmd *cmd = &r->carDraws[i];
+        for (int i = 0; i < r->carShadowDrawCount; i++) {
+            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
             if (!cmd->texture) continue;
             SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
             SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
@@ -3712,13 +3718,11 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         }
     }
 
-    /* Car shadow pass: drawn after car body so car-written depth blocks shadow
-     * on the car surface (LESS_OR_EQUAL fails where car body wrote smaller depth). */
-    if (r->carShadowDrawCount > 0 && r->carShadowPipeline) {
-        SDL_BindGPUGraphicsPipeline(rp, r->carShadowPipeline);
+    if (r->carDrawCount > 0 && r->carPipeline) {
+        SDL_BindGPUGraphicsPipeline(rp, r->carPipeline);
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &pfu, sizeof(pfu));
-        for (int i = 0; i < r->carShadowDrawCount; i++) {
-            SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[i];
+        for (int i = 0; i < r->carDrawCount; i++) {
+            SceneGPUCarDrawCmd *cmd = &r->carDraws[i];
             if (!cmd->texture) continue;
             SDL_PushGPUVertexUniformData(r->cmdBuf, 0, cmd->mvp, sizeof(cmd->mvp));
             SDL_GPUBufferBinding cvbb = {.buffer = cmd->vertBuf};
