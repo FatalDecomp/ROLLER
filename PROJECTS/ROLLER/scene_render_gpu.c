@@ -224,7 +224,7 @@ struct SceneRendererGPU {
     SDL_GPUGraphicsPipeline *trackDarkenBorderPipeline; /* optional compatibility shader: same multiply pipeline,
                                                          * but squares the source factor along quad-local edges. */
     SDL_GPUSampler          *sampler;
-    SDL_GPUSampler          *samplerNearest; /* always-nearest, used for cloud quads */
+    SDL_GPUSampler          *samplerNearest; /* always-nearest, mip 0 only: clouds, sky, sign depth copy, HUD */
 
     SDL_GPUTexture *depthTex;
     SDL_GPUTexture *signDepthCopyTex; /* depth snapshot taken after BUILDING, before SIGN; sampled by sign depth-check shader */
@@ -3933,8 +3933,13 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &hpu, sizeof(hpu));
         SDL_GPUBufferBinding hvbb = {.buffer = r->hudVertBuf};
         SDL_BindGPUVertexBuffers(hrp, 0, &hvbb, 1);
+        /* The HUD is the game's palette-indexed pixel art, drawn over the
+         * whole render target: sample it with nearest filtering, not the
+         * user's world filter (r->sampler, which can be bilinear or
+         * anisotropic and would smooth the HUD whenever the target is larger
+         * than the HUD source, for example at render scale above 1). */
         tsb.texture = r->hudOverlayTex;
-        tsb.sampler = r->sampler;
+        tsb.sampler = r->samplerNearest;
         SDL_BindGPUFragmentSamplers(hrp, 0, &tsb, 1);
         SDL_DrawGPUPrimitives(hrp, 6, 1, 0, 0);
         SDL_EndGPURenderPass(hrp);
