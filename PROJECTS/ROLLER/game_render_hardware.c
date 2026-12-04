@@ -1735,6 +1735,30 @@ void game_render_hw_draw_car_name_tag(int carIdx, const GameRenderCarPose *pose,
  * slider against the car body it sits closest to. */
 #define MAYTE_FLAME_DEPTH_BIAS 0.0001f
 
+/* Queues one particle quad on the GPU the way game_render_quad_screen's GPU
+ * branch does for a quad without a palette remap: colour from the palette
+ * entry in the low byte, alpha 0.5 with SURFACE_FLAG_TRANSPARENT, the
+ * particle tile of texture slot 18 with SURFACE_FLAG_APPLY_TEXTURE, and flat
+ * colour when that flag is clear or the tile is missing. Uses the particle
+ * depth set right before it. */
+static void queue_smoke_quad(SceneRendererGPU *gpu, int surf,
+                             const float ndcX[4], const float ndcY[4])
+{
+    const tColor *c = &palette[surf & 0xFF];
+    float cr = (float)c->byR / 63.0f;
+    float cg = (float)c->byG / 63.0f;
+    float cb = (float)c->byB / 63.0f;
+    float ca = (surf & SURFACE_FLAG_TRANSPARENT) ? 0.5f : 1.0f;
+    if ((surf & SURFACE_FLAG_APPLY_TEXTURE) != 0
+        && game_render_get_texture_handle(g_pGameRenderer, 18) != TEXTURE_HANDLE_INVALID) {
+        SDL_GPUTexture *tex = scene_render_gpu_get_particle_tile_texture(
+            gpu, 18, surf & SURFACE_MASK_TEXTURE_INDEX);
+        if (tex && scene_render_gpu_screen_quad_textured(gpu, ndcX, ndcY, tex, cr, cg, cb, ca))
+            return;
+    }
+    scene_render_gpu_screen_quad_flat(gpu, ndcX, ndcY, cr, cg, cb, ca);
+}
+
 /* Draw smoke/spray particles for a car using proper 3D perspective projection.
  * In the SW path this is handled inside DisplayCarWithPose (car.c ~1762).
  * In GPU mode DisplayCarWithPose does not run, so we call this separately. */
@@ -1774,6 +1798,20 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
 
     tCarSpray *pSprayArray = CarSpray[carIdx];
 
+    /* In split view game_render_quad_screen sends particles to the SW overlay,
+     * which needs SW pixel positions. Otherwise the corners are projected
+     * from camera space with the scene's own projection (as the name tags
+     * are), so particles stay on their car in "(native)" render scale, in the
+     * mirrors and with the FOV setting, where the SW pixel projection
+     * (winw/winh) differs from the GPU viewport. */
+    SceneRendererGPU *gpu = game_render_is_split_screen(g_pGameRenderer)
+                            ? NULL : game_render_get_gpu(g_pGameRenderer);
+    /* Camera units per final screen pixel at view depth 1: the SW pixel
+     * formula (VIEWDIST * x / z * scr_size / 64) inverted, as in the name tags.
+     * Multiplied by a view depth it turns a SW pixel size into a camera-space
+     * size at that depth. */
+    double pixToFv = (64.0 / (double)scr_size) / (double)VIEWDIST;
+
     for (int i = 0; i < 32; i++) {
         tCarSpray *p = &pSprayArray[i];
         if (p->iLifeTime <= 0) continue;
@@ -1800,9 +1838,6 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
         float invZ = 1.0f / camZ;
         int sx = hw_d2i((double)VIEWDIST * vx * invZ + xbase) * scr_size >> 6;
         int sy = (scr_size * (199 - hw_d2i((double)VIEWDIST * vy * invZ + ybase))) >> 6;
-        SmokePt[0][i].screen.x = sx;
-        SmokePt[0][i].screen.y = sy;
-        SmokePt[0][i].view.fZ  = camZ;
 
         /* GPU depth for this particle, matching the perspective formula in build_mvp.
          * Tiny forward bias covers CPU vs GPU float rounding (a few ULPs).
@@ -1815,8 +1850,8 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
         if (pCar->byCarDesignIdx == CAR_DESIGN_MAYTE)
           gndcZ -= MAYTE_FLAME_DEPTH_BIAS;
         if (gndcZ < 0.0f) gndcZ = 0.0f;
-        game_render_set_particle_depth(g_pGameRenderer, gndcZ);
 
+        float ndcX[4], ndcY[4];
         if ((uint8)p->iType == 1) {
             float vx2 = px + p->velocity.fX, vy2 = py + p->velocity.fY, vz2 = pz + p->velocity.fZ;
             float wx2 = vx2 * fRotMat00 + vy2 * fRotMat10 + vz2 * fRotMat20 + fCarPosX;
@@ -1834,19 +1869,35 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
             float camZ2 = (float)(dx2 * vk3 + dy2 * vk6 + dz2 * vk9);
             float clamp2 = camZ2 < SCENE_GPU_NEAR ? SCENE_GPU_NEAR : camZ2;
             float invZ2 = 1.0f / clamp2;
-            int sx2 = hw_d2i((double)VIEWDIST * svx * invZ2 + xbase) * scr_size >> 6;
-            int sy2 = (scr_size * (199 - hw_d2i((double)VIEWDIST * svy * invZ2 + ybase))) >> 6;
-            SmokePt[1][i].screen.x = sx2;
-            SmokePt[1][i].screen.y = sy2;
 
             int iTemp = (scr_size * hw_d2i((double)VIEWDIST * p->fSize * invZ)) >> 6;
             uint32 surf = p->iColor | SURFACE_FLAG_FLIP_BACKFACE;
-            CarPol.iSurfaceType  = surf;
-            CarPol.uiNumVerts    = 4;
-            CarPol.vertices[0].x = sx2 + iTemp; CarPol.vertices[0].y = sy2;
-            CarPol.vertices[1].x = sx2 - iTemp; CarPol.vertices[1].y = sy2;
-            CarPol.vertices[2].x = sx  - iTemp; CarPol.vertices[2].y = sy;
-            CarPol.vertices[3].x = sx  + iTemp; CarPol.vertices[3].y = sy;
+            if (!gpu) {
+                int sx2 = hw_d2i((double)VIEWDIST * svx * invZ2 + xbase) * scr_size >> 6;
+                int sy2 = (scr_size * (199 - hw_d2i((double)VIEWDIST * svy * invZ2 + ybase))) >> 6;
+                CarPol.iSurfaceType  = surf;
+                CarPol.uiNumVerts    = 4;
+                CarPol.vertices[0].x = sx2 + iTemp; CarPol.vertices[0].y = sy2;
+                CarPol.vertices[1].x = sx2 - iTemp; CarPol.vertices[1].y = sy2;
+                CarPol.vertices[2].x = sx  - iTemp; CarPol.vertices[2].y = sy;
+                CarPol.vertices[3].x = sx  + iTemp; CarPol.vertices[3].y = sy;
+                if ((surf & SURFACE_FLAG_APPLY_TEXTURE) == 0)
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
+                else
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+                continue;
+            }
+
+            /* Tail corners at clamp2, head corners at camZ. The half width is
+             * iTemp screen pixels at both ends, as in SW. */
+            double wTail = (double)iTemp * pixToFv * (double)clamp2;
+            double wHead = (double)iTemp * pixToFv * (double)camZ;
+            scene_render_gpu_project_to_ndc(gpu, (double)svx + wTail, svy, clamp2, &ndcX[0], &ndcY[0]);
+            scene_render_gpu_project_to_ndc(gpu, (double)svx - wTail, svy, clamp2, &ndcX[1], &ndcY[1]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx  - wHead, vy,  camZ,   &ndcX[2], &ndcY[2]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx  + wHead, vy,  camZ,   &ndcX[3], &ndcY[3]);
+
+            scene_render_gpu_set_particle_ndcz(gpu, gndcZ);
             /* v0,v1 are at the tail (camZ2); v2,v3 are at the head (camZ).
              * Supply per-vertex depth so the GPU interpolates Z across the quad
              * instead of using the head's flat depth for the whole trail. */
@@ -1858,27 +1909,36 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
                   tailNdcZ -= MAYTE_FLAME_DEPTH_BIAS;
                 if (tailNdcZ < 0.0f) tailNdcZ = 0.0f;
                 const float ndcZv[4] = {tailNdcZ, tailNdcZ, gndcZ, gndcZ};
-                game_render_set_particle_depth_pervertex(g_pGameRenderer, ndcZv);
+                scene_render_gpu_set_particle_ndcz_pervertex(gpu, ndcZv);
             }
-            if ((surf & SURFACE_FLAG_APPLY_TEXTURE) == 0)
-                game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
-            else
-                game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+            queue_smoke_quad(gpu, (int)surf, ndcX, ndcY);
         } else {
             float proj = (double)VIEWDIST * p->fSize * invZ;
             int iSize = hw_d2i(proj);
             if (iSize <= 0 || iSize >= 100) continue;
             int scSize = (scr_size * iSize) >> 6;
-            CarPol.iSurfaceType  = p->iColor;
-            CarPol.uiNumVerts    = 4;
-            CarPol.vertices[0].x = sx + scSize; CarPol.vertices[0].y = sy - scSize;
-            CarPol.vertices[1].x = sx - scSize; CarPol.vertices[1].y = sy - scSize;
-            CarPol.vertices[2].x = sx - scSize; CarPol.vertices[2].y = sy + scSize;
-            CarPol.vertices[3].x = sx + scSize; CarPol.vertices[3].y = sy + scSize;
-            if ((CarPol.iSurfaceType & SURFACE_FLAG_APPLY_TEXTURE) == 0)
-                game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
-            else
-                game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+            if (!gpu) {
+                CarPol.iSurfaceType  = p->iColor;
+                CarPol.uiNumVerts    = 4;
+                CarPol.vertices[0].x = sx + scSize; CarPol.vertices[0].y = sy - scSize;
+                CarPol.vertices[1].x = sx - scSize; CarPol.vertices[1].y = sy - scSize;
+                CarPol.vertices[2].x = sx - scSize; CarPol.vertices[2].y = sy + scSize;
+                CarPol.vertices[3].x = sx + scSize; CarPol.vertices[3].y = sy + scSize;
+                if ((CarPol.iSurfaceType & SURFACE_FLAG_APPLY_TEXTURE) == 0)
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
+                else
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+                continue;
+            }
+
+            /* Half size of scSize screen pixels, as in SW; screen up is +vy. */
+            double half = (double)scSize * pixToFv * (double)camZ;
+            scene_render_gpu_project_to_ndc(gpu, (double)vx + half, (double)vy + half, camZ, &ndcX[0], &ndcY[0]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx - half, (double)vy + half, camZ, &ndcX[1], &ndcY[1]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx - half, (double)vy - half, camZ, &ndcX[2], &ndcY[2]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx + half, (double)vy - half, camZ, &ndcX[3], &ndcY[3]);
+            scene_render_gpu_set_particle_ndcz(gpu, gndcZ);
+            queue_smoke_quad(gpu, p->iColor, ndcX, ndcY);
         }
     }
 }
