@@ -4073,6 +4073,7 @@ void scene_render_gpu_set_cull_mode(SceneRendererGPU *r, int mode)
     if (r->signBkPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkPipeline);      r->signBkPipeline      = NULL; }
     if (r->signDepthPipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signDepthPipeline);   r->signDepthPipeline   = NULL; }
     if (r->signBkDepthPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkDepthPipeline); r->signBkDepthPipeline = NULL; }
+    if (r->treePipeline)        { SDL_ReleaseGPUGraphicsPipeline(r->device, r->treePipeline);        r->treePipeline        = NULL; }
     if (r->wallPipeline)        { SDL_ReleaseGPUGraphicsPipeline(r->device, r->wallPipeline);        r->wallPipeline        = NULL; }
     if (r->bfWallPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfWallPipeline);      r->bfWallPipeline      = NULL; }
     if (r->shadowPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->shadowPipeline);      r->shadowPipeline      = NULL; }
@@ -4159,6 +4160,7 @@ void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
         r->shadowPipeline   = make_shadow_pipeline(r, sv, sfBl,       sc,    fm);
         r->trackDarkenPipeline = make_track_darken_pipeline(r, sv, sfOp, sc, fm);
         r->skyPipeline      = make_sky_pipeline(r, sv, sfOp, sc);
+        r->treePipeline     = make_tree_pipeline   (r, sv, sfOp,               sc, fm);
     }
     if (sv && sfTrack) {
         r->trackDarkenBorderPipeline = make_track_darken_pipeline(r, sv, sfTrack, sc, fm);
