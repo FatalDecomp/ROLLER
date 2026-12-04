@@ -403,6 +403,14 @@ struct SceneRendererGPU {
     SDL_GPUTexture     *msaaDepthTex;
     int                 msaaW, msaaH;
     SDL_GPUSampleCount  msaaSampleCount; /* SDL_GPU_SAMPLECOUNT_1 = disabled */
+    /* Last level passed to scene_render_gpu_set_msaa, before the support
+     * clamp; only used to log a clamp once per new request. */
+    SDL_GPUSampleCount  msaaRequestedCount;
+    /* Set when a frame or secondary view found MSAA on but its multisample
+     * targets missing (texture creation failed) and skipped its draws;
+     * scene_render_gpu_begin_frame then drops the renderer to 1x. Cleared by
+     * every applied scene_render_gpu_set_msaa change. */
+    bool                msaaFallbackPending;
 
     int   textureFilter;   /* 0=nearest, 1=bilinear, 2=anisotropic */
     bool  trilinear;       /* true = LINEAR mipmap mode; textures always have full mip chain */
@@ -754,6 +762,19 @@ static SDL_GPUSampleCount level_to_sample_count(int level)
     if (level == 2) return SDL_GPU_SAMPLECOUNT_4;
     if (level == 3) return SDL_GPU_SAMPLECOUNT_8;
     return SDL_GPU_SAMPLECOUNT_1;
+}
+
+/* Highest sample count <= sc that the device supports for both formats every
+ * MSAA target pair uses: the colour target format and D32_FLOAT depth
+ * (ensure_msaa_textures, ensure_secondary_textures). SAMPLECOUNT_1 needs no
+ * query. The SDL_GPUSampleCount values 1x..8x are consecutive (0..3). */
+static SDL_GPUSampleCount clamp_supported_sample_count(SceneRendererGPU *r, SDL_GPUSampleCount sc)
+{
+    while (sc > SDL_GPU_SAMPLECOUNT_1
+           && !(SDL_GPUTextureSupportsSampleCount(r->device, r->colorTargetFormat, sc)
+                && SDL_GPUTextureSupportsSampleCount(r->device, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, sc)))
+        sc = (SDL_GPUSampleCount)((int)sc - 1);
+    return sc;
 }
 
 static void ensure_msaa_textures(SceneRendererGPU *r, int w, int h)
@@ -2573,7 +2594,15 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     int savedTexParticleRangeCount = r->secPreTexParticleRangeCount;
 
     ensure_secondary_textures(r, slot, iTargetW, iTargetH);
-    if (!r->secondaryColorTex[slot] || !r->secondaryDepthTex[slot]) {
+    /* MSAA on but this slot's multisample targets missing (creation failed):
+     * the shared pipelines are built at msaaSampleCount and must not be bound
+     * to the single-sample targets, so skip this view (no composite is queued
+     * for a NULL return) and let the next begin_frame drop to 1x. */
+    bool bSecMsaaMissing = r->msaaSampleCount > SDL_GPU_SAMPLECOUNT_1
+        && (!r->secondaryMsaaColorTex[slot] || !r->secondaryMsaaDepthTex[slot]);
+    if (bSecMsaaMissing)
+        r->msaaFallbackPending = true;
+    if (!r->secondaryColorTex[slot] || !r->secondaryDepthTex[slot] || bSecMsaaMissing) {
         r->vertexCount = 0; r->drawCmdCount = 0;
         r->carDrawCount = 0; r->carShadowDrawCount = 0;
         r->particleVertCount = 0;
@@ -2919,6 +2948,21 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
         }
     }
 
+    /* MSAA fallback: an earlier frame or secondary view found MSAA on but its
+     * multisample targets missing and skipped its draws. Drop to 1x here,
+     * before this frame's command buffer is acquired. One log line per event
+     * (the flag is cleared by set_msaa). The caller's saved MSAA level is not
+     * touched; a later scene_render_gpu_set_msaa call with a higher level
+     * tries the multisample targets again. */
+    if (r->msaaFallbackPending) {
+        r->msaaFallbackPending = false;
+        if (r->msaaSampleCount > SDL_GPU_SAMPLECOUNT_1) {
+            SDL_Log("scene_render_gpu: MSAA %dx render targets could not be created; "
+                    "falling back to 1x (MSAA off)", 1 << (int)r->msaaSampleCount);
+            scene_render_gpu_set_msaa(r, 0);
+        }
+    }
+
     r->cmdBuf      = NULL;
     r->swapchainTex = NULL;
     if (r->window && r->pendingVsyncSet) {
@@ -3059,8 +3103,20 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         }
     }
     bool useMSAA = r->msaaSampleCount > SDL_GPU_SAMPLECOUNT_1;
-    if (useMSAA) ensure_msaa_textures(r, renderW, renderH);
-    if (useMSAA && (!r->msaaTex || !r->msaaDepthTex)) useMSAA = false;
+    if (useMSAA) {
+        ensure_msaa_textures(r, renderW, renderH);
+        if (!r->msaaTex || !r->msaaDepthTex) {
+            /* The scene pipelines are built at msaaSampleCount; drawing them
+             * into the single-sample targets instead is an invalid
+             * pipeline/target sample-count pairing (driver hang risk). Drop
+             * this frame (no swapchain texture is acquired yet, so the
+             * command buffer can be cancelled) and let the next begin_frame
+             * fall back to 1x. */
+            r->msaaFallbackPending = true;
+            scene_render_gpu_cancel_frame(r);
+            return false;
+        }
+    }
 
     /* Sort + physically repack BEFORE uploading -- the upload below just
      * copies r->vertices as-is, so reordering it afterward would be too
@@ -4090,8 +4146,17 @@ void scene_render_gpu_set_cull_mode(SceneRendererGPU *r, int mode)
 void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
 {
     if (!r) return;
-    SDL_GPUSampleCount sc = level_to_sample_count(level);
+    SDL_GPUSampleCount scRequested = level_to_sample_count(level);
+    SDL_GPUSampleCount sc = clamp_supported_sample_count(r, scRequested);
+    /* Log a clamp once per new request: callers re-apply the saved level
+     * (race start, settings apply), which would otherwise repeat the line. */
+    if (sc != scRequested && scRequested != r->msaaRequestedCount)
+        SDL_Log("scene_render_gpu: MSAA %dx not supported for colour target format %d "
+                "and D32_FLOAT depth; using %dx",
+                1 << (int)scRequested, (int)r->colorTargetFormat, 1 << (int)sc);
+    r->msaaRequestedCount = scRequested;
     if (sc == r->msaaSampleCount) return;
+    r->msaaFallbackPending = false;
 
     SDL_WaitForGPUIdle(r->device);
 

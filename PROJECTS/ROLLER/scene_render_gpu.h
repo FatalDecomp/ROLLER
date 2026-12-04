@@ -153,7 +153,11 @@ void scene_render_gpu_set_wireframe(SceneRendererGPU *r, bool enabled);
 /* mode: 0=default(none), 1=none, 2=back-face cull, 3=front-face cull (debug only) */
 void scene_render_gpu_set_cull_mode(SceneRendererGPU *r, int mode);
 
-/* level: 0=off, 1=2x, 2=4x, 3=8x */
+/* level: 0=off, 1=2x, 2=4x, 3=8x. Clamped down to the highest sample count
+ * the device supports for both the colour target format and D32_FLOAT depth
+ * (logged). If the multisample targets cannot be created, the frame (or the
+ * secondary view) that needed them is not drawn and the next begin_frame
+ * switches the renderer to 1x (logged). The caller's level is not changed. */
 void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level);
 
 void scene_render_gpu_set_hud_buffer(SceneRendererGPU *r,
