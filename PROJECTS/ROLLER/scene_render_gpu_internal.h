@@ -107,7 +107,7 @@ typedef struct {
 /* --------------------------------------------------------------------------
  * Deferred draw commands
  * -------------------------------------------------------------------------- */
-typedef enum { SCENE_GPU_DRAW_OPAQUE = 0, SCENE_GPU_DRAW_BLEND, SCENE_GPU_DRAW_BUILDING, SCENE_GPU_DRAW_BF_BUILDING, SCENE_GPU_DRAW_SIGN, SCENE_GPU_DRAW_SIGN_BK, SCENE_GPU_DRAW_TREE, SCENE_GPU_DRAW_WALL, SCENE_GPU_DRAW_BF_WALL, SCENE_GPU_DRAW_SHADOW, SCENE_GPU_DRAW_TRACK_DARKEN } SceneGPUDrawKind;
+typedef enum { SCENE_GPU_DRAW_OPAQUE = 0, SCENE_GPU_DRAW_BLEND, SCENE_GPU_DRAW_BUILDING, SCENE_GPU_DRAW_BF_BUILDING, SCENE_GPU_DRAW_SIGN, SCENE_GPU_DRAW_SIGN_BK, SCENE_GPU_DRAW_TREE, SCENE_GPU_DRAW_WALL, SCENE_GPU_DRAW_BF_WALL, SCENE_GPU_DRAW_TRACK_DARKEN } SceneGPUDrawKind;
 
 /* Sort key that names a draw command's texture by its source and the game's
  * own numbers, so it is the same on every launch (the SDL_GPUTexture pointer
@@ -172,15 +172,11 @@ struct SceneRendererGPU {
     SDL_GPUGraphicsPipeline *treePipeline;          /* LESS_OR_EQUAL + no depth write + CULL_NONE: tree billboards (bias factors set, bias not enabled) */
     SDL_GPUGraphicsPipeline *wallPipeline;     /* sfBl + LESS_OR_EQUAL; for TEXTURE_PAIR surfaces */
     SDL_GPUGraphicsPipeline *bfWallPipeline;  /* like wallPipeline + small depth bias; for TEXTURE_PAIR|FLIP_BACKFACE surfaces coplanar with adjacent walls */
-    SDL_GPUGraphicsPipeline *shadowPipeline;   /* blend + LESS_OR_EQUAL + no depth write + large bias; for car shadow quads coplanar with road */
     SDL_GPUGraphicsPipeline *trackDarkenPipeline; /* multiply blend (DST_COLOR*ZERO) + LESS_OR_EQUAL, no depth write;
                                                     * for TRANSPARENT non-textured TRACK world quads (drawtrk3.c glass/
                                                     * divider walls) -- SW renders these via shadow_poly()'s per-pixel
                                                     * palette-darken remap (polyf.c), not a fixed-alpha blend toward
-                                                    * black. This was previously misrouted through shadowTex/SHADOW
-                                                    * (a genuine car-shadow-only path that real car shadows never
-                                                    * actually reach -- they use carShadowDraws[]/screen quads
-                                                    * instead), which under-darkened these track surfaces. */
+                                                    * black. */
     SDL_GPUGraphicsPipeline *trackDarkenBorderPipeline; /* optional compatibility shader: same multiply pipeline,
                                                          * but squares the source factor along quad-local edges. */
     SDL_GPUSampler          *sampler;
@@ -214,8 +210,8 @@ struct SceneRendererGPU {
     int              peakDrawCmdCount;
     int              peakVertexCount;
     /* Actual GPU-level SDL_DrawGPUPrimitives/BindGPUFragmentSamplers calls
-     * this frame (world-quad geometry only: draw_cmd_kind + the road-shadow
-     * pass), reset every begin_frame. drawCmdCount above is just the queued
+     * this frame (world-quad geometry only: draw_cmd_kind), reset every
+     * begin_frame. drawCmdCount above is just the queued
      * METADATA count -- sorting by texture (compare_draw_order) cut rebinds
      * but not draw-call count, since each metadata entry still got its own
      * draw call regardless. gpuDrawCallsThisFrame is the real number after
@@ -339,7 +335,6 @@ struct SceneRendererGPU {
      * flushed; begin_frame recomputes it and invalidates stale entries on mismatch. */
     SDL_GPUTexture *flatColorCache[256];
     uint32_t        paletteCacheHash;
-    SDL_GPUTexture *shadowTex;       /* 50%-transparent black for car shadow quads */
     SDL_GPUTexture *darkenTex;       /* fully-opaque black for the pause-menu darken quad */
     SDL_GPUTexture *shadeLevelTex[SCENE_GPU_SHADE_LEVELS]; /* solid gray, one per shade_palette
                                                              * darkening level (see trackDarkenPipeline) --

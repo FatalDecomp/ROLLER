@@ -622,16 +622,7 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
     r->samplerNearest = SDL_CreateGPUSampler(device, &siNearest);
 
     {
-        uint8 shadowRgba[4 * 4 * 4];
-        for (int i = 0; i < 16; i++) {
-            shadowRgba[i*4+0] = 0; shadowRgba[i*4+1] = 0;
-            shadowRgba[i*4+2] = 0; shadowRgba[i*4+3] = 128;
-        }
-        r->shadowTex = scene_render_gpu_upload_rgba(device, shadowRgba, 4, 4, true);
-    }
-
-    {
-        /* Fully opaque (unlike shadowTex's baked-in 50%) so the tint alpha
+        /* Fully opaque so the tint alpha
          * passed to scene_render_gpu_screen_quad_darken() is the actual
          * final alpha, not multiplied against a second baked-in value. */
         uint8 darkenRgba[4 * 4 * 4];
@@ -758,7 +749,6 @@ void scene_render_gpu_destroy(SceneRendererGPU *r)
         if (r->flatColorCache[i])
             SDL_ReleaseGPUTexture(r->device, r->flatColorCache[i]);
     }
-    if (r->shadowTex)     SDL_ReleaseGPUTexture(r->device, r->shadowTex);
     if (r->darkenTex)     SDL_ReleaseGPUTexture(r->device, r->darkenTex);
     for (int i = 0; i < SCENE_GPU_SHADE_LEVELS; i++) {
         if (r->shadeLevelTex[i]) SDL_ReleaseGPUTexture(r->device, r->shadeLevelTex[i]);
@@ -993,7 +983,7 @@ void scene_render_gpu_secondary_view_will_queue(SceneRendererGPU *r)
  * supports MSAA but has no letterbox present blit or HUD, and signs always
  * use the simple bias-based pipeline (no depth-copy split) -- acceptable
  * simplifications for a small secondary view. Everything else (opaque/wall/
- * building/tree/blend geometry, cars, car shadows, road shadows, sky) is
+ * building/tree/blend geometry, cars, car shadows, sky) is
  * drawn exactly as the main pass would. */
 
 /* Computes the fog-blended sky/ground clear colour (skyClear, the render
@@ -1087,8 +1077,7 @@ static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount, bool *out
  * .sampler/.texture fields get overwritten here), matching how both
  * original macros used it. */
 /* BLEND relies on its queued order for correct back-to-front alpha
- * compositing; SHADOW is drawn through its own dedicated loop already (not
- * draw_cmd_kind), included here defensively in case that ever changes. Every
+ * compositing. Every
  * other kind is opaque and depth tested, so it is reordered by texture. That
  * is not free of visible effect: where two surfaces of one kind tie in depth
  * (a LESS compare keeps the first one drawn, LESS_OR_EQUAL the last) or
@@ -1099,7 +1088,7 @@ static bool upload_sky_polygon(SceneRendererGPU *r, int *outVertCount, bool *out
  * order is a choice, not something the original renderer prescribes. */
 static bool draw_kind_is_order_sensitive(SceneGPUDrawKind kind)
 {
-    return kind == SCENE_GPU_DRAW_BLEND || kind == SCENE_GPU_DRAW_SHADOW;
+    return kind == SCENE_GPU_DRAW_BLEND;
 }
 
 /* qsort has no user-data parameter in portable C; single-threaded renderer,
@@ -1161,7 +1150,7 @@ static void build_draw_order(SceneRendererGPU *r, int *order)
  * upload just copies r->vertices as-is) -- callers call this immediately
  * after build_draw_order, both before the upload step.
  *
- * Order-sensitive kinds (BLEND; SHADOW never reaches here) are copied
+ * Order-sensitive kinds (BLEND) are copied
  * through unmerged, in their original relative order (build_draw_order's own
  * stable fallback for those kinds already preserves it) -- reordering their
  * vertex data doesn't apply since they're never merged.
@@ -1239,8 +1228,7 @@ static void draw_cmd_kind(SceneRendererGPU *r, SDL_GPURenderPass *rp,
      * texture-grouped commands next to each other too when they happen to
      * have been queued in a run.
      * Never applied to BLEND (order-sensitive -- see
-     * draw_kind_is_order_sensitive); SHADOW never reaches this function at
-     * all (drawn via its own dedicated loop, also excluded there). */
+     * draw_kind_is_order_sensitive). */
     bool mergeable = (kind_filter != SCENE_GPU_DRAW_BLEND);
     int  mergedStart = -1, mergedCount = 0;
 
@@ -1629,25 +1617,6 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     SDL_GPUGraphicsPipeline *trackDarkenPipeline = track_darken_pipeline_for_draw(r);
     if (trackDarkenPipeline) { SDL_BindGPUGraphicsPipeline(rp, trackDarkenPipeline); draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_TRACK_DARKEN); }
     if (r->blendPipeline)  { SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);  draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND); }
-
-    if (r->shadowPipeline && r->drawCmdCount > 0) {
-        SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);  /* restore scene vertex buffer */
-        SDL_BindGPUGraphicsPipeline(rp, r->shadowPipeline);
-        /* Cars/car-shadows above pushed their own per-object MVP into the same
-         * uniform slot -- re-push the shared view VP before resuming
-         * SceneGPUDrawCmd (no per-object matrix) draws. */
-        SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
-        SDL_GPUTextureSamplerBinding stsb = {.texture = NULL, .sampler = r->sampler};
-        for (int i = 0; i < r->drawCmdCount; i++) {
-            SceneGPUDrawCmd *cmd = &r->drawCmds[i];
-            if (cmd->kind != SCENE_GPU_DRAW_SHADOW) continue;
-            stsb.texture = cmd->texture;
-            SDL_BindGPUFragmentSamplers(rp, 0, &stsb, 1);
-            r->gpuBindsThisFrame++;
-            r->gpuDrawCallsThisFrame++;
-            SDL_DrawGPUPrimitives(rp, (Uint32)cmd->vertexCount, 1, (Uint32)cmd->vertexStart, 0);
-        }
-    }
 
     /* Real smoke/spray/firework particles queued by THIS view's own draw_road()
      * (see drawSecTexParticles above) -- draw only the new ranges, leaving an
@@ -2386,27 +2355,6 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
     if (r->blendPipeline) {
         SDL_BindGPUGraphicsPipeline(rp, r->blendPipeline);
         draw_cmd_kind(r, rp, &tsb, NULL, drawOrder, SCENE_GPU_DRAW_BLEND);
-    }
-
-    /* Road shadow pass: drawn after car mesh so the car's written depth masks the
-     * shadow from appearing on the car body (fails LESS_OR_EQUAL where car is). */
-    if (r->shadowPipeline && r->drawCmdCount > 0) {
-        SDL_BindGPUVertexBuffers(rp, 0, &vbb, 1);  /* restore scene vertex buffer */
-        SDL_BindGPUGraphicsPipeline(rp, r->shadowPipeline);
-        /* Cars/car-shadows above pushed their own per-object MVP into the same
-         * uniform slot -- re-push the shared view VP before resuming
-         * SceneGPUDrawCmd (no per-object matrix) draws. */
-        SDL_PushGPUVertexUniformData(r->cmdBuf, 0, viewVP, sizeof(viewVP));
-        SDL_GPUTextureSamplerBinding stsb = {.texture = NULL, .sampler = r->sampler};
-        for (int i = 0; i < r->drawCmdCount; i++) {
-            SceneGPUDrawCmd *cmd = &r->drawCmds[i];
-            if (cmd->kind != SCENE_GPU_DRAW_SHADOW) continue;
-            stsb.texture = cmd->texture;
-            SDL_BindGPUFragmentSamplers(rp, 0, &stsb, 1);
-            r->gpuBindsThisFrame++;
-            r->gpuDrawCallsThisFrame++;
-            SDL_DrawGPUPrimitives(rp, (Uint32)cmd->vertexCount, 1, (Uint32)cmd->vertexStart, 0);
-        }
     }
 
     /* Particles: depth-tested against scene geometry, drawn inside the same
@@ -4590,10 +4538,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
              * (glass walls, loop-section divider walls) that SW renders via
              * shadow_poly() (polyf.c) -- a per-pixel palette-darken remap of
              * whatever's already on screen, NOT a blend toward a fixed colour.
-             * Approximate it with a multiply-blend pass instead of the old
-             * shadowTex/SHADOW routing -- that fixed-alpha blend under-darkened
-             * these surfaces badly enough that they were effectively
-             * invisible. */
+             * Approximate it with a multiply-blend pass. */
             int shadeLevel = surfIdx;
             if (shadeLevel < 0) shadeLevel = 0;
             if (shadeLevel >= SCENE_GPU_SHADE_LEVELS) shadeLevel = SCENE_GPU_SHADE_LEVELS - 1;
@@ -4629,8 +4574,6 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         kind = g_bSignsOnTop ? SCENE_GPU_DRAW_SIGN : SCENE_GPU_DRAW_BUILDING;
     else if (isBackTexSign)
         kind = SCENE_GPU_DRAW_SIGN_BK;
-    else if (gpuTex == r->shadowTex)
-        kind = SCENE_GPU_DRAW_SHADOW;
     else if (isTrackDarken)
         kind = SCENE_GPU_DRAW_TRACK_DARKEN;
     else if (surfaceFlags & SURFACE_FLAG_TRANSPARENT)

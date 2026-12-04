@@ -9,8 +9,8 @@
  * The make_*_pipeline functions hold each pipeline's fixed state. Some of it
  * is deliberate quirk, kept as found (read from the code, effect not
  * measured): the tree pipeline sets depth bias factors without enabling the
- * bias, the car pipeline enables the bias with zero factors, the legacy
- * shadow and track darken pipelines leave the cull mode at its zero value
+ * bias, the car pipeline enables the bias with zero factors, the track
+ * darken pipeline leaves the cull mode at its zero value
  * (none), the sign depth pipelines are always single-sample, and the HUD
  * pipeline has no depth target and no sample count (single-sample). */
 
@@ -162,61 +162,6 @@ static SDL_GPUGraphicsPipeline *make_scene_pipeline(SceneRendererGPU *r,
     return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
 }
 
-/* Shadow pipeline: blend + LESS_OR_EQUAL depth (no write) + large bias.
- * Large bias is required because car shadow quads can be at or slightly
- * below the road surface in NDC space when the car is on the ground. */
-static SDL_GPUGraphicsPipeline *make_shadow_pipeline(SceneRendererGPU *r,
-                                                      SDL_GPUShader *vert,
-                                                      SDL_GPUShader *frag,
-                                                      SDL_GPUSampleCount sc,
-                                                      SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = { .pitch = sizeof(SceneGPUVertex),
-                                               .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = { .vertex_attributes = attrs, .num_vertex_attributes = 2,
-                                .vertex_buffer_descriptions = &binding, .num_vertex_buffers = 1 },
-        .target_info = { .color_target_descriptions = &ct, .num_color_targets = 1,
-                         .has_depth_stencil_target = true,
-                         .depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT },
-        .multisample_state = { .sample_count = sc },
-        /* Shadow is drawn AFTER the car mesh. Car-surface depth (written by the
-         * car pass) blocks the shadow where the car body is; only road pixels
-         * (D_road ≈ D_shadow) get darkened.  A small bias overcomes fp noise
-         * on the coplanar road surface without punching through kerbs. */
-        .depth_stencil_state = { .enable_depth_test  = true,
-                                 .enable_depth_write = false,
-                                 .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL },
-        .rasterizer_state = { .fill_mode  = fillMode,
-                              .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-                              .enable_depth_bias          = true,
-                              .depth_bias_constant_factor = -50.0f,
-                              .depth_bias_slope_factor    = -1.0f }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
 /* Multiply blend (result = srcColor * dstColor): approximates shadow_poly()'s
  * per-pixel palette-darken remap for TRANSPARENT non-textured track quads
  * (see trackDarkenPipeline / shadeLevelTex comments). LESS_OR_EQUAL depth
@@ -260,7 +205,7 @@ static SDL_GPUGraphicsPipeline *make_track_darken_pipeline(SceneRendererGPU *r,
                          .has_depth_stencil_target = true,
                          .depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT },
         .multisample_state = { .sample_count = sc },
-        /* Same fp-noise concern as make_shadow_pipeline's bias comment: these
+        /* Depth bias against floating-point noise: these
          * quads are ordinary track geometry (walls/floors), and are very
          * plausibly coincident (or a hair further) than an adjacent already-
          * drawn opaque quad at the exact same screen position -- LESS_OR_EQUAL
@@ -991,7 +936,6 @@ typedef enum {
     SCENE_GPU_MAKE_SIGN,          /* make_sign_pipeline: sc, fm */
     SCENE_GPU_MAKE_SIGN_BK,       /* make_sign_bk_pipeline: sc, fm */
     SCENE_GPU_MAKE_SIGN_DEPTH,    /* make_sign_depth_pipeline: cull mode, fm (always 1x) */
-    SCENE_GPU_MAKE_SHADOW,        /* make_shadow_pipeline: sc, fm */
     SCENE_GPU_MAKE_TRACK_DARKEN,  /* make_track_darken_pipeline: sc, fm */
     SCENE_GPU_MAKE_SKY,           /* make_sky_pipeline: sc (always FILL) */
     SCENE_GPU_MAKE_TREE,          /* make_tree_pipeline: sc, fm */
@@ -1037,8 +981,6 @@ static const SceneGPUPipelineDesc s_sceneGpuPipelines[] = {
       SCENE_GPU_SHADER_SCENE_VERTEX, SCENE_GPU_SHADER_SCENE_PIXEL_BLEND, false, true, 0.0f, 0.0f, SDL_GPU_CULLMODE_NONE },
     { "bfWall", offsetof(SceneRendererGPU, bfWallPipeline), SCENE_GPU_BATCH_SCENE, SCENE_GPU_MAKE_SCENE,
       SCENE_GPU_SHADER_SCENE_VERTEX, SCENE_GPU_SHADER_SCENE_PIXEL_BLEND, false, true, -20.0f, 0.0f, SDL_GPU_CULLMODE_NONE },
-    { "shadow", offsetof(SceneRendererGPU, shadowPipeline), SCENE_GPU_BATCH_SCENE, SCENE_GPU_MAKE_SHADOW,
-      SCENE_GPU_SHADER_SCENE_VERTEX, SCENE_GPU_SHADER_SCENE_PIXEL_BLEND, false, false, 0.0f, 0.0f, SDL_GPU_CULLMODE_NONE },
     { "trackDarken", offsetof(SceneRendererGPU, trackDarkenPipeline), SCENE_GPU_BATCH_SCENE, SCENE_GPU_MAKE_TRACK_DARKEN,
       SCENE_GPU_SHADER_SCENE_VERTEX, SCENE_GPU_SHADER_SCENE_PIXEL, false, false, 0.0f, 0.0f, SDL_GPU_CULLMODE_NONE },
     { "sky", offsetof(SceneRendererGPU, skyPipeline), SCENE_GPU_BATCH_SCENE, SCENE_GPU_MAKE_SKY,
@@ -1084,7 +1026,6 @@ static SDL_GPUGraphicsPipeline *make_pipeline(SceneRendererGPU *r,
     case SCENE_GPU_MAKE_SIGN:         return make_sign_pipeline(r, vert, frag, sc, fm);
     case SCENE_GPU_MAKE_SIGN_BK:      return make_sign_bk_pipeline(r, vert, frag, sc, fm);
     case SCENE_GPU_MAKE_SIGN_DEPTH:   return make_sign_depth_pipeline(r, vert, frag, d->cullMode, fm);
-    case SCENE_GPU_MAKE_SHADOW:       return make_shadow_pipeline(r, vert, frag, sc, fm);
     case SCENE_GPU_MAKE_TRACK_DARKEN: return make_track_darken_pipeline(r, vert, frag, sc, fm);
     case SCENE_GPU_MAKE_SKY:          return make_sky_pipeline(r, vert, frag, sc);
     case SCENE_GPU_MAKE_TREE:         return make_tree_pipeline(r, vert, frag, sc, fm);
