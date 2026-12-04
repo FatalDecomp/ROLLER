@@ -407,6 +407,16 @@ struct SceneRendererGPU {
      * scene_render_gpu_begin_frame then drops the renderer to 1x. Cleared by
      * every applied scene_render_gpu_set_msaa change. */
     bool                msaaFallbackPending;
+    /* Edge-triggered log of failed pipeline builds (scene_gpu_pipelines_build):
+     * a failed build logs only when no failure was logged since the last
+     * successful build, or when its request (sets, sample count, fill mode,
+     * cull mode) differs from the last logged one. */
+    bool                pipelineBuildFailureLogged;
+    bool                pipelineBuildFailureNew;  /* the last failed build logged its lines */
+    unsigned            pipelineBuildFailedSets;
+    SDL_GPUSampleCount  pipelineBuildFailedSc;
+    SDL_GPUFillMode     pipelineBuildFailedFm;
+    int                 pipelineBuildFailedCullMode;
 
     int   textureFilter;   /* 0=nearest, 1=bilinear, 2=anisotropic */
     bool  trilinear;       /* true = LINEAR mipmap mode; textures always have full mip chain */
@@ -463,5 +473,33 @@ struct SceneRendererGPU {
     }                          texParticleRanges[SCENE_GPU_MAX_TEX_RANGES];
     int                        texParticleRangeCount;
 };
+
+/* --------------------------------------------------------------------------
+ * Pipelines (scene_render_gpu_pipelines.c)
+ * -------------------------------------------------------------------------- */
+
+/* Rebuild sets: every pipeline member belongs to exactly one. */
+enum {
+    SCENE_GPU_PIPELINE_SET_SCENE    = 1u << 0, /* world, signs, sky, tree: built at create, rebuilt on wireframe, cull mode and MSAA change */
+    SCENE_GPU_PIPELINE_SET_CAR      = 1u << 1, /* car body and car shadow: built at create, rebuilt on wireframe and MSAA change */
+    SCENE_GPU_PIPELINE_SET_PARTICLE = 1u << 2, /* flat and textured particles: built at create, rebuilt on MSAA change */
+    SCENE_GPU_PIPELINE_SET_HUD      = 1u << 3, /* HUD overlay: built at create only */
+    SCENE_GPU_PIPELINE_SET_ALL      = SCENE_GPU_PIPELINE_SET_SCENE | SCENE_GPU_PIPELINE_SET_CAR
+                                    | SCENE_GPU_PIPELINE_SET_PARTICLE | SCENE_GPU_PIPELINE_SET_HUD
+};
+
+/* Creates every pipeline of `sets` with sample count `sc` and fill mode `fm`
+ * (pipelines that hard-code either ignore it). Only when all of them were
+ * created are the current members of those sets released and replaced;
+ * otherwise each failure is logged, the new pipelines are released, the
+ * members stay unchanged and false is returned. Failures are logged only
+ * for the first failing build of a request (pipelineBuildFailureLogged);
+ * pipelineBuildFailureNew tells the caller whether this call logged. Reads
+ * r->device, r->colorTargetFormat and r->cullMode. */
+bool scene_gpu_pipelines_build(SceneRendererGPU *r, unsigned sets,
+                               SDL_GPUSampleCount sc, SDL_GPUFillMode fm);
+
+/* Releases every pipeline member and sets it to NULL. */
+void scene_gpu_pipelines_release_all(SceneRendererGPU *r);
 
 #endif /* SCENE_RENDER_GPU_INTERNAL_H */

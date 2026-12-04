@@ -3,13 +3,7 @@
 #include "debug_overlay.h"
 #include "polytex.h"              /* startsx, startsy */
 #include "sound.h"                /* pal_addr */
-#include "game_scene_shaders.h"   /* scene vertex/pixel SPIRV+MSL */
-#if defined(_WIN32)
-#include "game_dxil_shaders.h"    /* scene/car/HUD/particle DXIL */
-#endif
 #include "menu_shaders.h"         /* menu_mesh_* — reused for car pipeline */
-#include "game_hud_shaders.h"     /* HUD overlay vertex/pixel */
-#include "game_particle_shaders.h" /* particle vertex/pixel */
 #include "3d.h"                   /* wide_on */
 #include "roller.h"               /* ROLLERTryAcquireGPUSwapchainTexture */
 #include "png_writer.h"           /* RollerWriteRgbaPng -- "Pick Textures as PNG" debug export */
@@ -576,828 +570,9 @@ bool scene_render_gpu_project_to_ndc(const SceneRendererGPU *r,
     return true;
 }
 
-#if defined(_WIN32)
-static bool find_dxil_shader(const unsigned char *pbySpirv,
-                             const unsigned char **ppbyDxil,
-                             unsigned int *puiDxilSize)
-{
-#define MATCH_DXIL_SHADER(name) \
-    if (pbySpirv == name##_spirv) { \
-        *ppbyDxil = name##_dxil; \
-        *puiDxilSize = name##_dxil_size; \
-        return true; \
-    }
-    MATCH_DXIL_SHADER(game_scene_vertex)
-    MATCH_DXIL_SHADER(game_scene_pixel)
-    MATCH_DXIL_SHADER(game_scene_pixel_blend)
-    MATCH_DXIL_SHADER(game_scene_track_darken_pixel)
-    MATCH_DXIL_SHADER(game_scene_sign_pixel)
-    MATCH_DXIL_SHADER(game_car_vertex)
-    MATCH_DXIL_SHADER(game_car_pixel)
-    MATCH_DXIL_SHADER(game_hud_vertex)
-    MATCH_DXIL_SHADER(game_hud_pixel)
-    MATCH_DXIL_SHADER(game_particle_vertex)
-    MATCH_DXIL_SHADER(game_particle_pixel)
-    MATCH_DXIL_SHADER(game_particle_tex_vertex)
-    MATCH_DXIL_SHADER(game_particle_tex_pixel)
-#undef MATCH_DXIL_SHADER
-    return false;
-}
-#endif
-
-static SDL_GPUShader *load_shader(SDL_GPUDevice *dev, SDL_GPUShaderStage stage,
-                                   const unsigned char *spirv, unsigned int spirv_sz,
-                                   const unsigned char *msl,   unsigned int msl_sz,
-                                   int num_samplers, int num_uniforms)
-{
-    SDL_GPUShaderFormat fmts = SDL_GetGPUShaderFormats(dev);
-    SDL_GPUShaderCreateInfo info = {
-        .stage = stage,
-        .num_samplers = (Uint32)num_samplers,
-        .num_uniform_buffers = (Uint32)num_uniforms
-    };
-    if (fmts & SDL_GPU_SHADERFORMAT_SPIRV) {
-        info.format = SDL_GPU_SHADERFORMAT_SPIRV;
-        info.code = spirv; info.code_size = spirv_sz;
-        info.entrypoint = "main";
-    } else if (fmts & SDL_GPU_SHADERFORMAT_MSL) {
-        info.format = SDL_GPU_SHADERFORMAT_MSL;
-        info.code = msl; info.code_size = msl_sz;
-        info.entrypoint = "main0";
-#if defined(_WIN32)
-    } else if (fmts & SDL_GPU_SHADERFORMAT_DXIL) {
-        const unsigned char *pbyDxil = NULL;
-        unsigned int uiDxilSize = 0;
-        if (!find_dxil_shader(spirv, &pbyDxil, &uiDxilSize))
-            return NULL;
-        info.format = SDL_GPU_SHADERFORMAT_DXIL;
-        info.code = pbyDxil;
-        info.code_size = uiDxilSize;
-        info.entrypoint = "main";
-#endif
-    } else {
-        return NULL;
-    }
-    return SDL_CreateGPUShader(dev, &info);
-}
-
-static SDL_GPUGraphicsPipeline *make_scene_pipeline(SceneRendererGPU *r,
-                                                     SDL_GPUShader *vert,
-                                                     SDL_GPUShader *frag,
-                                                     bool blendEnable,
-                                                     bool depthBias,
-                                                     float biasConst,
-                                                     float biasSlope,
-                                                     SDL_GPUSampleCount sc,
-                                                     SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat
-    };
-    if (blendEnable) {
-        ct.blend_state.enable_blend          = true;
-        ct.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-        ct.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-        ct.blend_state.color_blend_op        = SDL_GPU_BLENDOP_ADD;
-        ct.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        ct.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-        ct.blend_state.alpha_blend_op        = SDL_GPU_BLENDOP_ADD;
-    }
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader  = vert,
-        .fragment_shader = frag,
-        .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes     = attrs,
-            .num_vertex_attributes = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state = { .sample_count = sc },
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = !blendEnable,
-            /* LESS_OR_EQUAL when depthBias is set (blend pass and building pass)
-             * so coplanar signs/decals at the same depth as the opaque wall they
-             * sit on still pass the depth test. */
-            .compare_op = depthBias ? SDL_GPU_COMPAREOP_LESS_OR_EQUAL
-                                    : SDL_GPU_COMPAREOP_LESS
-        }
-    };
-    pi.rasterizer_state.fill_mode   = fillMode;
-    pi.rasterizer_state.front_face  = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-    pi.rasterizer_state.cull_mode   = (r->cullMode == 2) ? SDL_GPU_CULLMODE_BACK
-                                    : (r->cullMode == 3) ? SDL_GPU_CULLMODE_FRONT
-                                    : SDL_GPU_CULLMODE_NONE;
-    if (biasConst != 0.0f || biasSlope != 0.0f) {
-        pi.rasterizer_state.enable_depth_bias          = true;
-        pi.rasterizer_state.depth_bias_constant_factor = biasConst;
-        pi.rasterizer_state.depth_bias_slope_factor    = biasSlope;
-    }
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-/* Shadow pipeline: blend + LESS_OR_EQUAL depth (no write) + large bias.
- * Large bias is required because car shadow quads can be at or slightly
- * below the road surface in NDC space when the car is on the ground. */
-static SDL_GPUGraphicsPipeline *make_shadow_pipeline(SceneRendererGPU *r,
-                                                      SDL_GPUShader *vert,
-                                                      SDL_GPUShader *frag,
-                                                      SDL_GPUSampleCount sc,
-                                                      SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = { .pitch = sizeof(SceneGPUVertex),
-                                               .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = { .vertex_attributes = attrs, .num_vertex_attributes = 2,
-                                .vertex_buffer_descriptions = &binding, .num_vertex_buffers = 1 },
-        .target_info = { .color_target_descriptions = &ct, .num_color_targets = 1,
-                         .has_depth_stencil_target = true,
-                         .depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT },
-        .multisample_state = { .sample_count = sc },
-        /* Shadow is drawn AFTER the car mesh. Car-surface depth (written by the
-         * car pass) blocks the shadow where the car body is; only road pixels
-         * (D_road ≈ D_shadow) get darkened.  A small bias overcomes fp noise
-         * on the coplanar road surface without punching through kerbs. */
-        .depth_stencil_state = { .enable_depth_test  = true,
-                                 .enable_depth_write = false,
-                                 .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL },
-        .rasterizer_state = { .fill_mode  = fillMode,
-                              .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-                              .enable_depth_bias          = true,
-                              .depth_bias_constant_factor = -50.0f,
-                              .depth_bias_slope_factor    = -1.0f }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-/* Multiply blend (result = srcColor * dstColor): approximates shadow_poly()'s
- * per-pixel palette-darken remap for TRANSPARENT non-textured track quads
- * (see trackDarkenPipeline / shadeLevelTex comments). LESS_OR_EQUAL depth
- * test against the opaque geometry already drawn beneath it, no depth write
- * -- lets two adjacent/overlapping track-darken quads (e.g. at a chunk
- * boundary) both composite rather than the second one losing a depth tie,
- * matching SW's no-depth-buffer painter-style double-darkening at seams. */
-static SDL_GPUGraphicsPipeline *make_track_darken_pipeline(SceneRendererGPU *r,
-                                                            SDL_GPUShader *vert,
-                                                            SDL_GPUShader *frag,
-                                                            SDL_GPUSampleCount sc,
-                                                            SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = { .pitch = sizeof(SceneGPUVertex),
-                                               .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = { .vertex_attributes = attrs, .num_vertex_attributes = 2,
-                                .vertex_buffer_descriptions = &binding, .num_vertex_buffers = 1 },
-        .target_info = { .color_target_descriptions = &ct, .num_color_targets = 1,
-                         .has_depth_stencil_target = true,
-                         .depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT },
-        .multisample_state = { .sample_count = sc },
-        /* Same fp-noise concern as make_shadow_pipeline's bias comment: these
-         * quads are ordinary track geometry (walls/floors), and are very
-         * plausibly coincident (or a hair further) than an adjacent already-
-         * drawn opaque quad at the exact same screen position -- LESS_OR_EQUAL
-         * alone can lose that tie to floating-point rounding and silently
-         * never draw despite being correctly queued. */
-        .depth_stencil_state = { .enable_depth_test  = true,
-                                 .enable_depth_write = false,
-                                 .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL },
-        .rasterizer_state = { .fill_mode  = fillMode,
-                              .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-                              .enable_depth_bias          = true,
-                              .depth_bias_constant_factor = -50.0f,
-                              .depth_bias_slope_factor    = -1.0f }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-static SDL_GPUGraphicsPipeline *make_sign_pipeline(SceneRendererGPU *r,
-                                                    SDL_GPUShader *vert,
-                                                    SDL_GPUShader *frag,
-                                                    SDL_GPUSampleCount sc,
-                                                    SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state  = { .sample_count = sc },
-        /* Signs drawn last (after opaque, wall, building) so the depth buffer
-         * already contains all solid geometry.  LESS_OR_EQUAL + large negative
-         * bias lets signs that are coplanar with or slightly behind their wall
-         * surface still pass the depth test. */
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = true,
-            .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL
-        },
-        .rasterizer_state = {
-            .fill_mode                  = fillMode,
-            .front_face                 = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-            .enable_depth_bias          = true,
-            .depth_bias_constant_factor = -4096.0f,
-            .depth_bias_clamp           = 0.0f,
-            .depth_bias_slope_factor    = -1.0f,
-        }
-    };
-    /* Signs must only be visible from their front face (the side with correct
-     * UV).  The back face, which faces the wrong side of the boundary wall,
-     * renders with H-flipped texture and must be discarded. */
-    pi.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-/* Same depth settings as make_sign_pipeline, but no face culling.
- * Used for gen BK BF back-texture sign content: the polygon is back-facing
- * from the camera (dot < 0 triggered texture_back substitution), so BACK
- * culling would discard it. */
-static SDL_GPUGraphicsPipeline *make_sign_bk_pipeline(SceneRendererGPU *r,
-                                                       SDL_GPUShader *vert,
-                                                       SDL_GPUShader *frag,
-                                                       SDL_GPUSampleCount sc,
-                                                       SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state  = { .sample_count = sc },
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = true,
-            .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL
-        },
-        .rasterizer_state = {
-            .fill_mode                  = fillMode,
-            .cull_mode                  = SDL_GPU_CULLMODE_NONE,
-            .front_face                 = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-            .enable_depth_bias          = true,
-            .depth_bias_constant_factor = -4096.0f,
-            .depth_bias_clamp           = 0.0f,
-            .depth_bias_slope_factor    = -1.0f,
-        }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-/* COMPARE_ALWAYS + depth-write off: sign rendering with depth check done in
- * the fragment shader (game_scene_sign_pixel.hlsl) against a pre-sign depth
- * snapshot.  Non-MSAA only; MSAA falls back to the bias-based signPipeline. */
-static SDL_GPUGraphicsPipeline *make_sign_depth_pipeline(SceneRendererGPU *r,
-                                                          SDL_GPUShader *vert,
-                                                          SDL_GPUShader *fragSign,
-                                                          SDL_GPUCullMode cullMode,
-                                                          SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = fragSign,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state  = { .sample_count = SDL_GPU_SAMPLECOUNT_1 },
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = false,
-            .compare_op         = SDL_GPU_COMPAREOP_ALWAYS
-        },
-        .rasterizer_state = {
-            .fill_mode  = fillMode,
-            .cull_mode  = cullMode,
-            .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-        }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-/* LESS_OR_EQUAL + negative bias + no depth write + CULL_NONE: tree billboard
- * sprites win against walls (similar depth) but still lose to the road
- * (genuinely closer to camera → smaller depth value despite bias). */
-static SDL_GPUGraphicsPipeline *make_tree_pipeline(SceneRendererGPU *r,
-                                                    SDL_GPUShader *vert,
-                                                    SDL_GPUShader *fragOp,
-                                                    SDL_GPUSampleCount sc,
-                                                    SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = fragOp,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state  = { .sample_count = sc },
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = false,
-            .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL
-        },
-        .rasterizer_state = {
-            .fill_mode                  = fillMode,
-            .cull_mode                  = SDL_GPU_CULLMODE_NONE,
-            .front_face                 = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-            .depth_bias_constant_factor = -200.0f,
-            .depth_bias_clamp           = 0.0f,
-            .depth_bias_slope_factor    = -1.0f,
-        }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-static SDL_GPUGraphicsPipeline *make_car_pipeline(SceneRendererGPU *r,
-                                                   SDL_GPUShader *vert,
-                                                   SDL_GPUShader *frag,
-                                                   SDL_GPUSampleCount sc,
-                                                   SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[3] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUMeshVertex, position)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUMeshVertex, uv)},
-        {.location=2, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
-         .offset=(Uint32)offsetof(SceneGPUMeshVertex, color)}
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUMeshVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader  = vert,
-        .fragment_shader = frag,
-        .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes     = attrs,
-            .num_vertex_attributes = 3,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .rasterizer_state = {
-            /* CULLMODE_BACK: each polygon's front face (exterior) is rendered;
-             * pBacks[] twin polygons (reversed winding) cover the back side.
-             * Shadow quad normal points +Z (upward, toward camera) so it is
-             * front-facing and renders correctly with this cull mode. */
-            .fill_mode  = fillMode,
-            .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-            .cull_mode  = SDL_GPU_CULLMODE_BACK,
-            .enable_depth_bias = true,
-            //.depth_bias_constant_factor = -50.0f,
-            //.depth_bias_clamp = 0.0f,
-            //.depth_bias_slope_factor = -1.0f,
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state = { .sample_count = sc },
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = true,
-            .compare_op         = SDL_GPU_COMPAREOP_LESS
-        }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-static SDL_GPUGraphicsPipeline *make_car_shadow_pipeline(SceneRendererGPU *r,
-                                                          SDL_GPUShader *vert,
-                                                          SDL_GPUShader *frag,
-                                                          SDL_GPUSampleCount sc,
-                                                          SDL_GPUFillMode fillMode)
-{
-    SDL_GPUVertexAttribute attrs[3] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUMeshVertex, position)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUMeshVertex, uv)},
-        {.location=2, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
-         .offset=(Uint32)offsetof(SceneGPUMeshVertex, color)}
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUMeshVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 3,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        /* CULL_NONE: shadow quad may be seen at a grazing angle */
-        .rasterizer_state = {
-            .fill_mode  = fillMode,
-            .front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-            .cull_mode  = SDL_GPU_CULLMODE_NONE,
-            .enable_depth_bias          = true,
-            .depth_bias_constant_factor = -200.0f,
-            .depth_bias_slope_factor    = -5.0f,
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state = { .sample_count = sc },
-        /* Drawn before the car bodies, which paint over it.
-         * No depth write: the shadow does not change the depth the bodies test against. */
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = false,
-            .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL
-        }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-static SDL_GPUGraphicsPipeline *make_sky_pipeline(SceneRendererGPU *r,
-                                                      SDL_GPUShader *vert,
-                                                      SDL_GPUShader *frag,
-                                                      SDL_GPUSampleCount sc)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUVertex, u)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch      = sizeof(SceneGPUVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .multisample_state   = { .sample_count = sc },
-        .depth_stencil_state = { .enable_depth_test = false, .enable_depth_write = false }
-    };
-    pi.rasterizer_state.fill_mode  = SDL_GPU_FILLMODE_FILL;
-    pi.rasterizer_state.cull_mode  = SDL_GPU_CULLMODE_NONE;
-    pi.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-static SDL_GPUGraphicsPipeline *make_particle_pipeline(SceneRendererGPU *r,
-                                                        SDL_GPUShader *vert,
-                                                        SDL_GPUShader *frag,
-                                                        SDL_GPUSampleCount sc)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUParticleVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
-         .offset=(Uint32)offsetof(SceneGPUParticleVertex, r)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch      = sizeof(SceneGPUParticleVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = false,
-            .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL
-        },
-        .multisample_state = { .sample_count = sc }
-    };
-    pi.rasterizer_state.fill_mode  = SDL_GPU_FILLMODE_FILL;
-    pi.rasterizer_state.cull_mode  = SDL_GPU_CULLMODE_NONE;
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-static SDL_GPUGraphicsPipeline *make_tex_particle_pipeline(SceneRendererGPU *r,
-                                                           SDL_GPUShader *vert,
-                                                           SDL_GPUShader *frag,
-                                                           SDL_GPUSampleCount sc)
-{
-    SDL_GPUVertexAttribute attrs[3] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-         .offset=(Uint32)offsetof(SceneGPUTexParticleVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUTexParticleVertex, u)},
-        {.location=2, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
-         .offset=(Uint32)offsetof(SceneGPUTexParticleVertex, r)},
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch      = sizeof(SceneGPUTexParticleVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader   = vert,
-        .fragment_shader = frag,
-        .primitive_type  = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes          = attrs,
-            .num_vertex_attributes      = 3,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = true,
-            .depth_stencil_format      = SDL_GPU_TEXTUREFORMAT_D32_FLOAT
-        },
-        .depth_stencil_state = {
-            .enable_depth_test  = true,
-            .enable_depth_write = false,
-            .compare_op         = SDL_GPU_COMPAREOP_LESS_OR_EQUAL
-        },
-        .multisample_state = { .sample_count = sc }
-    };
-    pi.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    pi.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
-static SDL_GPUGraphicsPipeline *make_hud_pipeline(SceneRendererGPU *r,
-                                                   SDL_GPUShader *vert,
-                                                   SDL_GPUShader *frag)
-{
-    SDL_GPUVertexAttribute attrs[2] = {
-        {.location=0, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUHUDVertex, x)},
-        {.location=1, .format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-         .offset=(Uint32)offsetof(SceneGPUHUDVertex, u)}
-    };
-    SDL_GPUVertexBufferDescription binding = {
-        .pitch = sizeof(SceneGPUHUDVertex),
-        .input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX
-    };
-    SDL_GPUColorTargetDescription ct = {
-        .format = r->colorTargetFormat,
-        .blend_state = {
-            .enable_blend          = true,
-            .src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-            .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .color_blend_op        = SDL_GPU_BLENDOP_ADD,
-            .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
-            .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-            .alpha_blend_op        = SDL_GPU_BLENDOP_ADD
-        }
-    };
-    SDL_GPUGraphicsPipelineCreateInfo pi = {
-        .vertex_shader  = vert,
-        .fragment_shader = frag,
-        .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .vertex_input_state = {
-            .vertex_attributes     = attrs,
-            .num_vertex_attributes = 2,
-            .vertex_buffer_descriptions = &binding,
-            .num_vertex_buffers         = 1
-        },
-        .target_info = {
-            .color_target_descriptions = &ct,
-            .num_color_targets         = 1,
-            .has_depth_stencil_target  = false
-        }
-    };
-    return SDL_CreateGPUGraphicsPipeline(r->device, &pi);
-}
-
 /* ==========================================================================
  * Public API
  * ========================================================================== */
-
-static void rebuild_scene_pipelines(SceneRendererGPU *r, SDL_GPUSampleCount sc, SDL_GPUFillMode fm);
 
 SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *window)
 {
@@ -1481,96 +656,13 @@ SceneRendererGPU *scene_render_gpu_create(SDL_GPUDevice *device, SDL_Window *win
         r->shadeLevelTex[i] = scene_render_gpu_upload_rgba(device, shadeRgba, 4, 4, true);
     }
 
-    /* ---- Scene shaders + pipelines ---- */
-    rebuild_scene_pipelines(r, SDL_GPU_SAMPLECOUNT_1, SDL_GPU_FILLMODE_FILL);
-    if (!r->opaquePipeline || !r->blendPipeline || !r->buildingPipeline || !r->bfBuildingPipeline || !r->signPipeline || !r->signBkPipeline || !r->signDepthPipeline || !r->signBkDepthPipeline || !r->treePipeline || !r->wallPipeline || !r->bfWallPipeline || !r->shadowPipeline || !r->trackDarkenPipeline || !r->trackDarkenBorderPipeline || !r->skyPipeline) {
-        SDL_Log("scene_render_gpu: scene pipeline creation failed format=%d "
-                "opaque=%d blend=%d building=%d bfBuilding=%d sign=%d "
-                "signBk=%d signDepth=%d signBkDepth=%d tree=%d wall=%d "
-                "bfWall=%d shadow=%d darken=%d darkenBorder=%d sky=%d: %s",
-                (int)r->colorTargetFormat,
-                r->opaquePipeline != NULL, r->blendPipeline != NULL,
-                r->buildingPipeline != NULL, r->bfBuildingPipeline != NULL,
-                r->signPipeline != NULL, r->signBkPipeline != NULL,
-                r->signDepthPipeline != NULL, r->signBkDepthPipeline != NULL,
-                r->treePipeline != NULL, r->wallPipeline != NULL,
-                r->bfWallPipeline != NULL, r->shadowPipeline != NULL,
-                r->trackDarkenPipeline != NULL,
-                r->trackDarkenBorderPipeline != NULL, r->skyPipeline != NULL,
-                SDL_GetError());
+    /* ---- Shaders + pipelines (scene_render_gpu_pipelines.c) ---- */
+    if (!scene_gpu_pipelines_build(r, SCENE_GPU_PIPELINE_SET_ALL,
+                                   SDL_GPU_SAMPLECOUNT_1, SDL_GPU_FILLMODE_FILL)) {
+        SDL_Log("scene_render_gpu: pipeline creation failed for colour target format %d",
+                (int)r->colorTargetFormat);
         goto fail;
     }
-
-    /* ---- Car shaders (game_car_* add fog+gamma; menu_mesh_* kept for menu) ---- */
-    SDL_GPUShader *cv = load_shader(device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_car_vertex_spirv, game_car_vertex_spirv_size,
-        game_car_vertex_msl,   game_car_vertex_msl_size, 0, 1);
-    SDL_GPUShader *cf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_car_pixel_spirv,  game_car_pixel_spirv_size,
-        game_car_pixel_msl,    game_car_pixel_msl_size,  1, 1);
-    if (!cv || !cf) {
-        if (cv) SDL_ReleaseGPUShader(device, cv);
-        if (cf) SDL_ReleaseGPUShader(device, cf);
-        goto fail;
-    }
-
-    r->carPipeline = make_car_pipeline(r, cv, cf, SDL_GPU_SAMPLECOUNT_1, SDL_GPU_FILLMODE_FILL);
-    r->carShadowPipeline = make_car_shadow_pipeline(r, cv, cf, SDL_GPU_SAMPLECOUNT_1, SDL_GPU_FILLMODE_FILL);
-    SDL_ReleaseGPUShader(device, cv);
-    SDL_ReleaseGPUShader(device, cf);
-    if (!r->carPipeline || !r->carShadowPipeline) goto fail;
-
-    /* ---- HUD shaders ---- */
-    SDL_GPUShader *hv = load_shader(device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_hud_vertex_spirv, game_hud_vertex_spirv_size,
-        game_hud_vertex_msl,   game_hud_vertex_msl_size, 0, 0);
-    SDL_GPUShader *hf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_hud_pixel_spirv,  game_hud_pixel_spirv_size,
-        game_hud_pixel_msl,    game_hud_pixel_msl_size,  1, 1);
-    if (!hv || !hf) {
-        if (hv) SDL_ReleaseGPUShader(device, hv);
-        if (hf) SDL_ReleaseGPUShader(device, hf);
-        goto fail;
-    }
-
-    r->hudPipeline = make_hud_pipeline(r, hv, hf);
-    SDL_ReleaseGPUShader(device, hv);
-    SDL_ReleaseGPUShader(device, hf);
-    if (!r->hudPipeline) goto fail;
-
-    /* ---- Particle shaders ---- */
-    SDL_GPUShader *pv = load_shader(device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_particle_vertex_spirv, game_particle_vertex_spirv_size,
-        game_particle_vertex_msl,   game_particle_vertex_msl_size, 0, 0);
-    SDL_GPUShader *pf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_particle_pixel_spirv,  game_particle_pixel_spirv_size,
-        game_particle_pixel_msl,    game_particle_pixel_msl_size,  0, 0);
-    if (!pv || !pf) {
-        if (pv) SDL_ReleaseGPUShader(device, pv);
-        if (pf) SDL_ReleaseGPUShader(device, pf);
-        goto fail;
-    }
-    r->particlePipeline = make_particle_pipeline(r, pv, pf, SDL_GPU_SAMPLECOUNT_1);
-    SDL_ReleaseGPUShader(device, pv);
-    SDL_ReleaseGPUShader(device, pf);
-    if (!r->particlePipeline) { SDL_Log("PARTICLE: pipeline creation failed: %s", SDL_GetError()); goto fail; }
-
-    /* ---- Textured particle shaders ---- */
-    SDL_GPUShader *tpv = load_shader(device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_particle_tex_vertex_spirv, game_particle_tex_vertex_spirv_size,
-        game_particle_tex_vertex_msl,   game_particle_tex_vertex_msl_size, 0, 0);
-    SDL_GPUShader *tpf = load_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_particle_tex_pixel_spirv,  game_particle_tex_pixel_spirv_size,
-        game_particle_tex_pixel_msl,    game_particle_tex_pixel_msl_size,  1, 0);
-    if (!tpv || !tpf) {
-        if (tpv) SDL_ReleaseGPUShader(device, tpv);
-        if (tpf) SDL_ReleaseGPUShader(device, tpf);
-        goto fail;
-    }
-    r->texParticlePipeline = make_tex_particle_pipeline(r, tpv, tpf, SDL_GPU_SAMPLECOUNT_1);
-    SDL_ReleaseGPUShader(device, tpv);
-    SDL_ReleaseGPUShader(device, tpf);
-    if (!r->texParticlePipeline) goto fail;
 
     /* ---- Static HUD full-screen quad (6 verts) ----
      * shadercross (HLSL→SPIR-V) negates SV_Position.y to convert from D3D
@@ -1694,29 +786,10 @@ void scene_render_gpu_destroy(SceneRendererGPU *r)
     free(r->drawCmds);
     free(r->repackVertices);
     free(r->repackDrawCmds);
-    if (r->opaquePipeline)   SDL_ReleaseGPUGraphicsPipeline(r->device, r->opaquePipeline);
-    if (r->blendPipeline)    SDL_ReleaseGPUGraphicsPipeline(r->device, r->blendPipeline);
-    if (r->buildingPipeline)   SDL_ReleaseGPUGraphicsPipeline(r->device, r->buildingPipeline);
-    if (r->bfBuildingPipeline) SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfBuildingPipeline);
-    if (r->signPipeline)         SDL_ReleaseGPUGraphicsPipeline(r->device, r->signPipeline);
-    if (r->signBkPipeline)       SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkPipeline);
-    if (r->signDepthPipeline)    SDL_ReleaseGPUGraphicsPipeline(r->device, r->signDepthPipeline);
-    if (r->signBkDepthPipeline)  SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkDepthPipeline);
-    if (r->treePipeline)         SDL_ReleaseGPUGraphicsPipeline(r->device, r->treePipeline);
-    if (r->wallPipeline)     SDL_ReleaseGPUGraphicsPipeline(r->device, r->wallPipeline);
-    if (r->bfWallPipeline)   SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfWallPipeline);
-    if (r->shadowPipeline)      SDL_ReleaseGPUGraphicsPipeline(r->device, r->shadowPipeline);
-    if (r->trackDarkenPipeline) SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenPipeline);
-    if (r->trackDarkenBorderPipeline) SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenBorderPipeline);
-    if (r->carPipeline)         SDL_ReleaseGPUGraphicsPipeline(r->device, r->carPipeline);
-    if (r->carShadowPipeline)   SDL_ReleaseGPUGraphicsPipeline(r->device, r->carShadowPipeline);
-    if (r->skyPipeline)         SDL_ReleaseGPUGraphicsPipeline(r->device, r->skyPipeline);
-    if (r->hudPipeline)      SDL_ReleaseGPUGraphicsPipeline(r->device, r->hudPipeline);
-    if (r->particlePipeline)    SDL_ReleaseGPUGraphicsPipeline(r->device, r->particlePipeline);
+    scene_gpu_pipelines_release_all(r);
     if (r->particleVertBuf)     SDL_ReleaseGPUBuffer(r->device, r->particleVertBuf);
     if (r->particleVertXfer)    SDL_ReleaseGPUTransferBuffer(r->device, r->particleVertXfer);
     free(r->particleVerts);
-    if (r->texParticlePipeline) SDL_ReleaseGPUGraphicsPipeline(r->device, r->texParticlePipeline);
     if (r->texParticleVertBuf)  SDL_ReleaseGPUBuffer(r->device, r->texParticleVertBuf);
     if (r->texParticleVertXfer) SDL_ReleaseGPUTransferBuffer(r->device, r->texParticleVertXfer);
     free(r->texParticleVerts);
@@ -2729,8 +1802,15 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
     if (r->msaaFallbackPending) {
         r->msaaFallbackPending = false;
         if (r->msaaSampleCount > SDL_GPU_SAMPLECOUNT_1) {
-            SDL_Log("scene_render_gpu: MSAA %dx render targets could not be created; "
-                    "falling back to 1x (MSAA off)", 1 << (int)r->msaaSampleCount);
+            /* When the 1x pipeline build of an earlier fallback failed, this
+             * retries every frame; log only the first attempt. */
+            bool bFallbackFailedBefore = r->pipelineBuildFailureLogged
+                && r->pipelineBuildFailedSc == SDL_GPU_SAMPLECOUNT_1
+                && r->pipelineBuildFailedSets == (SCENE_GPU_PIPELINE_SET_SCENE | SCENE_GPU_PIPELINE_SET_CAR
+                                                  | SCENE_GPU_PIPELINE_SET_PARTICLE);
+            if (!bFallbackFailedBefore)
+                SDL_Log("scene_render_gpu: MSAA %dx render targets could not be created; "
+                        "falling back to 1x (MSAA off)", 1 << (int)r->msaaSampleCount);
             scene_render_gpu_set_msaa(r, 0);
         }
     }
@@ -3919,51 +2999,6 @@ void scene_render_gpu_set_emulate_software_track_darken_border(SceneRendererGPU 
     r->emulateSoftwareTrackDarkenBorder = enabled;
 }
 
-static void rebuild_scene_pipelines(SceneRendererGPU *r, SDL_GPUSampleCount sc, SDL_GPUFillMode fm)
-{
-    SDL_GPUShader *sv = load_shader(r->device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_scene_vertex_spirv, game_scene_vertex_spirv_size,
-        game_scene_vertex_msl,   game_scene_vertex_msl_size, 0, 1);
-    SDL_GPUShader *sfOp = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_pixel_spirv,  game_scene_pixel_spirv_size,
-        game_scene_pixel_msl,    game_scene_pixel_msl_size,  1, 1);
-    SDL_GPUShader *sfBl = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_pixel_blend_spirv, game_scene_pixel_blend_spirv_size,
-        game_scene_pixel_blend_msl,   game_scene_pixel_blend_msl_size,  1, 1);
-    SDL_GPUShader *sfTrack = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_track_darken_pixel_spirv, game_scene_track_darken_pixel_spirv_size,
-        game_scene_track_darken_pixel_msl,   game_scene_track_darken_pixel_msl_size,  1, 1);
-    SDL_GPUShader *sfSign = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_sign_pixel_spirv,  game_scene_sign_pixel_spirv_size,
-        game_scene_sign_pixel_msl,    game_scene_sign_pixel_msl_size,    2, 1);
-    if (sv && sfOp && sfBl) {
-        r->opaquePipeline        = make_scene_pipeline(r, sv, sfOp, false, false, 0.0f,    0.0f,  sc, fm);
-        r->blendPipeline         = make_scene_pipeline(r, sv, sfBl, true,  true,  0.0f,    0.0f,  sc, fm);
-        r->buildingPipeline      = make_scene_pipeline(r, sv, sfOp, false, true,  0.0f,    0.0f,  sc, fm);
-        r->bfBuildingPipeline    = make_scene_pipeline(r, sv, sfOp, false, true,  -200.0f, -1.0f, sc, fm);
-        r->signPipeline          = make_sign_pipeline   (r, sv, sfOp,               sc, fm);
-        r->signBkPipeline        = make_sign_bk_pipeline(r, sv, sfOp,               sc, fm);
-        r->wallPipeline          = make_scene_pipeline  (r, sv, sfBl, false, true,  0.0f,   0.0f, sc, fm);
-        r->bfWallPipeline        = make_scene_pipeline  (r, sv, sfBl, false, true,  -20.0f, 0.0f, sc, fm);
-        r->shadowPipeline        = make_shadow_pipeline (r, sv, sfBl,               sc, fm);
-        r->trackDarkenPipeline   = make_track_darken_pipeline(r, sv, sfOp,          sc, fm);
-        r->skyPipeline           = make_sky_pipeline    (r, sv, sfOp, sc);
-        r->treePipeline          = make_tree_pipeline   (r, sv, sfOp,               sc, fm);
-    }
-    if (sv && sfTrack) {
-        r->trackDarkenBorderPipeline = make_track_darken_pipeline(r, sv, sfTrack, sc, fm);
-    }
-    if (sv && sfSign) {
-        r->signDepthPipeline     = make_sign_depth_pipeline(r, sv, sfSign, SDL_GPU_CULLMODE_BACK, fm);
-        r->signBkDepthPipeline   = make_sign_depth_pipeline(r, sv, sfSign, SDL_GPU_CULLMODE_NONE, fm);
-    }
-    if (sv)     SDL_ReleaseGPUShader(r->device, sv);
-    if (sfOp)   SDL_ReleaseGPUShader(r->device, sfOp);
-    if (sfBl)   SDL_ReleaseGPUShader(r->device, sfBl);
-    if (sfTrack) SDL_ReleaseGPUShader(r->device, sfTrack);
-    if (sfSign) SDL_ReleaseGPUShader(r->device, sfSign);
-}
-
 void scene_render_gpu_set_wireframe(SceneRendererGPU *r, bool enabled)
 {
     if (!r || r->wireframe == enabled) return;
@@ -3971,70 +3006,39 @@ void scene_render_gpu_set_wireframe(SceneRendererGPU *r, bool enabled)
 
     SDL_WaitForGPUIdle(r->device);
 
-    if (r->opaquePipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->opaquePipeline);   r->opaquePipeline   = NULL; }
-    if (r->blendPipeline)    { SDL_ReleaseGPUGraphicsPipeline(r->device, r->blendPipeline);    r->blendPipeline    = NULL; }
-    if (r->buildingPipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->buildingPipeline);   r->buildingPipeline   = NULL; }
-    if (r->bfBuildingPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfBuildingPipeline); r->bfBuildingPipeline = NULL; }
-    if (r->signPipeline)         { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signPipeline);         r->signPipeline         = NULL; }
-    if (r->signBkPipeline)       { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkPipeline);       r->signBkPipeline       = NULL; }
-    if (r->signDepthPipeline)    { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signDepthPipeline);    r->signDepthPipeline    = NULL; }
-    if (r->signBkDepthPipeline)  { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkDepthPipeline);  r->signBkDepthPipeline  = NULL; }
-    if (r->treePipeline)         { SDL_ReleaseGPUGraphicsPipeline(r->device, r->treePipeline);         r->treePipeline         = NULL; }
-    if (r->wallPipeline)         { SDL_ReleaseGPUGraphicsPipeline(r->device, r->wallPipeline);         r->wallPipeline         = NULL; }
-    if (r->bfWallPipeline)       { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfWallPipeline);       r->bfWallPipeline       = NULL; }
-    if (r->shadowPipeline)       { SDL_ReleaseGPUGraphicsPipeline(r->device, r->shadowPipeline);       r->shadowPipeline       = NULL; }
-    if (r->trackDarkenPipeline)  { SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenPipeline);  r->trackDarkenPipeline  = NULL; }
-    if (r->trackDarkenBorderPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenBorderPipeline); r->trackDarkenBorderPipeline = NULL; }
-    if (r->carPipeline)          { SDL_ReleaseGPUGraphicsPipeline(r->device, r->carPipeline);          r->carPipeline          = NULL; }
-    if (r->carShadowPipeline)    { SDL_ReleaseGPUGraphicsPipeline(r->device, r->carShadowPipeline);    r->carShadowPipeline    = NULL; }
-    if (r->skyPipeline)          { SDL_ReleaseGPUGraphicsPipeline(r->device, r->skyPipeline);          r->skyPipeline          = NULL; }
-
     SDL_GPUFillMode fm = enabled ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
     SDL_GPUSampleCount sc = r->msaaSampleCount;
 
-    rebuild_scene_pipelines(r, sc, fm);
-
-    SDL_GPUShader *cv = load_shader(r->device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_car_vertex_spirv, game_car_vertex_spirv_size,
-        game_car_vertex_msl,   game_car_vertex_msl_size, 0, 1);
-    SDL_GPUShader *cf = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_car_pixel_spirv,  game_car_pixel_spirv_size,
-        game_car_pixel_msl,    game_car_pixel_msl_size,  1, 1);
-    if (cv && cf) {
-        r->carPipeline       = make_car_pipeline(r, cv, cf, sc, fm);
-        r->carShadowPipeline = make_car_shadow_pipeline(r, cv, cf, sc, fm);
+    if (!scene_gpu_pipelines_build(r, SCENE_GPU_PIPELINE_SET_SCENE | SCENE_GPU_PIPELINE_SET_CAR,
+                                   sc, fm)) {
+        /* The previous pipelines stay in use, so the flag keeps their fill
+         * mode and the next call with the same value tries again. */
+        r->wireframe = !enabled;
+        if (r->pipelineBuildFailureNew)
+            SDL_Log("scene_render_gpu: wireframe %s not applied; keeping the previous pipelines",
+                    enabled ? "on" : "off");
     }
-    if (cv) SDL_ReleaseGPUShader(r->device, cv);
-    if (cf) SDL_ReleaseGPUShader(r->device, cf);
 }
 
 void scene_render_gpu_set_cull_mode(SceneRendererGPU *r, int mode)
 {
     if (!r || r->cullMode == mode) return;
+    int iPreviousMode = r->cullMode;
     r->cullMode = mode;
 
     SDL_WaitForGPUIdle(r->device);
 
-    if (r->opaquePipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->opaquePipeline);   r->opaquePipeline   = NULL; }
-    if (r->blendPipeline)    { SDL_ReleaseGPUGraphicsPipeline(r->device, r->blendPipeline);    r->blendPipeline    = NULL; }
-    if (r->buildingPipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->buildingPipeline);   r->buildingPipeline   = NULL; }
-    if (r->bfBuildingPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfBuildingPipeline); r->bfBuildingPipeline = NULL; }
-    if (r->signPipeline)        { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signPipeline);        r->signPipeline        = NULL; }
-    if (r->signBkPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkPipeline);      r->signBkPipeline      = NULL; }
-    if (r->signDepthPipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signDepthPipeline);   r->signDepthPipeline   = NULL; }
-    if (r->signBkDepthPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkDepthPipeline); r->signBkDepthPipeline = NULL; }
-    if (r->treePipeline)        { SDL_ReleaseGPUGraphicsPipeline(r->device, r->treePipeline);        r->treePipeline        = NULL; }
-    if (r->wallPipeline)        { SDL_ReleaseGPUGraphicsPipeline(r->device, r->wallPipeline);        r->wallPipeline        = NULL; }
-    if (r->bfWallPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfWallPipeline);      r->bfWallPipeline      = NULL; }
-    if (r->shadowPipeline)      { SDL_ReleaseGPUGraphicsPipeline(r->device, r->shadowPipeline);      r->shadowPipeline      = NULL; }
-    if (r->trackDarkenPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenPipeline); r->trackDarkenPipeline = NULL; }
-    if (r->trackDarkenBorderPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenBorderPipeline); r->trackDarkenBorderPipeline = NULL; }
-    if (r->skyPipeline)         { SDL_ReleaseGPUGraphicsPipeline(r->device, r->skyPipeline);         r->skyPipeline         = NULL; }
-
     SDL_GPUFillMode fm = r->wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
     SDL_GPUSampleCount sc = r->msaaSampleCount;
 
-    rebuild_scene_pipelines(r, sc, fm);
+    if (!scene_gpu_pipelines_build(r, SCENE_GPU_PIPELINE_SET_SCENE, sc, fm)) {
+        /* make_scene_pipeline reads r->cullMode, so it is set before the
+         * build and restored when the previous pipelines stay in use. */
+        r->cullMode = iPreviousMode;
+        if (r->pipelineBuildFailureNew)
+            SDL_Log("scene_render_gpu: cull mode %d not applied; keeping cull mode %d",
+                    mode, iPreviousMode);
+    }
 }
 
 void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
@@ -4054,26 +3058,17 @@ void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
 
     SDL_WaitForGPUIdle(r->device);
 
-    /* Release pipelines — they must be rebuilt with the new sample count. */
-    if (r->opaquePipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->opaquePipeline);   r->opaquePipeline   = NULL; }
-    if (r->blendPipeline)    { SDL_ReleaseGPUGraphicsPipeline(r->device, r->blendPipeline);    r->blendPipeline    = NULL; }
-    if (r->buildingPipeline)   { SDL_ReleaseGPUGraphicsPipeline(r->device, r->buildingPipeline);   r->buildingPipeline   = NULL; }
-    if (r->bfBuildingPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfBuildingPipeline); r->bfBuildingPipeline = NULL; }
-    if (r->signPipeline)         { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signPipeline);         r->signPipeline         = NULL; }
-    if (r->signBkPipeline)       { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkPipeline);       r->signBkPipeline       = NULL; }
-    if (r->signDepthPipeline)    { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signDepthPipeline);    r->signDepthPipeline    = NULL; }
-    if (r->signBkDepthPipeline)  { SDL_ReleaseGPUGraphicsPipeline(r->device, r->signBkDepthPipeline);  r->signBkDepthPipeline  = NULL; }
-    if (r->treePipeline)         { SDL_ReleaseGPUGraphicsPipeline(r->device, r->treePipeline);         r->treePipeline         = NULL; }
-    if (r->wallPipeline)         { SDL_ReleaseGPUGraphicsPipeline(r->device, r->wallPipeline);         r->wallPipeline         = NULL; }
-    if (r->bfWallPipeline)       { SDL_ReleaseGPUGraphicsPipeline(r->device, r->bfWallPipeline);       r->bfWallPipeline       = NULL; }
-    if (r->shadowPipeline)       { SDL_ReleaseGPUGraphicsPipeline(r->device, r->shadowPipeline);       r->shadowPipeline       = NULL; }
-    if (r->trackDarkenPipeline)  { SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenPipeline);  r->trackDarkenPipeline  = NULL; }
-    if (r->trackDarkenBorderPipeline) { SDL_ReleaseGPUGraphicsPipeline(r->device, r->trackDarkenBorderPipeline); r->trackDarkenBorderPipeline = NULL; }
-    if (r->carPipeline)          { SDL_ReleaseGPUGraphicsPipeline(r->device, r->carPipeline);          r->carPipeline          = NULL; }
-    if (r->carShadowPipeline)    { SDL_ReleaseGPUGraphicsPipeline(r->device, r->carShadowPipeline);    r->carShadowPipeline    = NULL; }
-    if (r->skyPipeline)          { SDL_ReleaseGPUGraphicsPipeline(r->device, r->skyPipeline);          r->skyPipeline          = NULL; }
-    if (r->particlePipeline)     { SDL_ReleaseGPUGraphicsPipeline(r->device, r->particlePipeline);     r->particlePipeline     = NULL; }
-    if (r->texParticlePipeline)  { SDL_ReleaseGPUGraphicsPipeline(r->device, r->texParticlePipeline);  r->texParticlePipeline  = NULL; }
+    /* Pipelines must be rebuilt with the new sample count. When that fails,
+     * the previous pipelines, MSAA textures and sample count stay in use, and
+     * the next call with the same level tries again. */
+    SDL_GPUFillMode fm = r->wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
+    if (!scene_gpu_pipelines_build(r, SCENE_GPU_PIPELINE_SET_SCENE | SCENE_GPU_PIPELINE_SET_CAR
+                                      | SCENE_GPU_PIPELINE_SET_PARTICLE, sc, fm)) {
+        if (r->pipelineBuildFailureNew)
+            SDL_Log("scene_render_gpu: MSAA %dx not applied; keeping %dx",
+                    1 << (int)sc, 1 << (int)r->msaaSampleCount);
+        return;
+    }
 
     /* Release MSAA textures — recreated in the next end_frame at the right size. */
     if (r->msaaTex)      { SDL_ReleaseGPUTexture(r->device, r->msaaTex);      r->msaaTex      = NULL; }
@@ -4090,84 +3085,6 @@ void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level)
     }
 
     r->msaaSampleCount = sc;
-
-    SDL_GPUShader *sv = load_shader(r->device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_scene_vertex_spirv, game_scene_vertex_spirv_size,
-        game_scene_vertex_msl,   game_scene_vertex_msl_size, 0, 1);
-    SDL_GPUShader *sfOp = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_pixel_spirv,  game_scene_pixel_spirv_size,
-        game_scene_pixel_msl,    game_scene_pixel_msl_size,  1, 1);
-    SDL_GPUShader *sfBl = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_pixel_blend_spirv, game_scene_pixel_blend_spirv_size,
-        game_scene_pixel_blend_msl,   game_scene_pixel_blend_msl_size,  1, 1);
-    SDL_GPUShader *sfTrack = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_track_darken_pixel_spirv, game_scene_track_darken_pixel_spirv_size,
-        game_scene_track_darken_pixel_msl,   game_scene_track_darken_pixel_msl_size,  1, 1);
-    SDL_GPUShader *sfSign = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_scene_sign_pixel_spirv,  game_scene_sign_pixel_spirv_size,
-        game_scene_sign_pixel_msl,    game_scene_sign_pixel_msl_size,    2, 1);
-    SDL_GPUFillMode fm = r->wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
-    if (sv && sfOp && sfBl) {
-        r->opaquePipeline   = make_scene_pipeline(r, sv, sfOp, false, false, 0.0f,   0.0f, sc, fm);
-        r->blendPipeline    = make_scene_pipeline(r, sv, sfBl, true,  true,  0.0f,   0.0f, sc, fm);
-        r->buildingPipeline   = make_scene_pipeline(r, sv, sfOp, false, true,   0.0f,  0.0f, sc, fm);
-        r->bfBuildingPipeline = make_scene_pipeline(r, sv, sfOp, false, true,  -200.0f, -1.0f, sc, fm);
-        r->signPipeline     = make_sign_pipeline   (r, sv, sfOp,               sc, fm);
-        r->signBkPipeline   = make_sign_bk_pipeline(r, sv, sfOp,               sc, fm);
-        r->wallPipeline     = make_scene_pipeline  (r, sv, sfBl, false, true,   0.0f, 0.0f, sc, fm);
-        r->bfWallPipeline   = make_scene_pipeline  (r, sv, sfBl, false, true,  -20.0f, 0.0f, sc, fm);
-        r->shadowPipeline   = make_shadow_pipeline(r, sv, sfBl,       sc,    fm);
-        r->trackDarkenPipeline = make_track_darken_pipeline(r, sv, sfOp, sc, fm);
-        r->skyPipeline      = make_sky_pipeline(r, sv, sfOp, sc);
-        r->treePipeline     = make_tree_pipeline   (r, sv, sfOp,               sc, fm);
-    }
-    if (sv && sfTrack) {
-        r->trackDarkenBorderPipeline = make_track_darken_pipeline(r, sv, sfTrack, sc, fm);
-    }
-    if (sv && sfSign) {
-        r->signDepthPipeline   = make_sign_depth_pipeline(r, sv, sfSign, SDL_GPU_CULLMODE_BACK, fm);
-        r->signBkDepthPipeline = make_sign_depth_pipeline(r, sv, sfSign, SDL_GPU_CULLMODE_NONE, fm);
-    }
-    if (sv)     SDL_ReleaseGPUShader(r->device, sv);
-    if (sfOp)   SDL_ReleaseGPUShader(r->device, sfOp);
-    if (sfBl)   SDL_ReleaseGPUShader(r->device, sfBl);
-    if (sfTrack) SDL_ReleaseGPUShader(r->device, sfTrack);
-    if (sfSign) SDL_ReleaseGPUShader(r->device, sfSign);
-
-    SDL_GPUShader *cv = load_shader(r->device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_car_vertex_spirv, game_car_vertex_spirv_size,
-        game_car_vertex_msl,   game_car_vertex_msl_size, 0, 1);
-    SDL_GPUShader *cf = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_car_pixel_spirv,  game_car_pixel_spirv_size,
-        game_car_pixel_msl,    game_car_pixel_msl_size,  1, 1);
-    if (cv && cf) {
-        r->carPipeline       = make_car_pipeline(r, cv, cf, sc, fm);
-        r->carShadowPipeline = make_car_shadow_pipeline(r, cv, cf, sc, fm);
-    }
-    if (cv) SDL_ReleaseGPUShader(r->device, cv);
-    if (cf) SDL_ReleaseGPUShader(r->device, cf);
-
-    SDL_GPUShader *pv = load_shader(r->device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_particle_vertex_spirv, game_particle_vertex_spirv_size,
-        game_particle_vertex_msl,   game_particle_vertex_msl_size, 0, 0);
-    SDL_GPUShader *pf = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_particle_pixel_spirv,  game_particle_pixel_spirv_size,
-        game_particle_pixel_msl,    game_particle_pixel_msl_size,  0, 0);
-    if (pv && pf)
-        r->particlePipeline = make_particle_pipeline(r, pv, pf, sc);
-    if (pv) SDL_ReleaseGPUShader(r->device, pv);
-    if (pf) SDL_ReleaseGPUShader(r->device, pf);
-
-    SDL_GPUShader *tpv = load_shader(r->device, SDL_GPU_SHADERSTAGE_VERTEX,
-        game_particle_tex_vertex_spirv, game_particle_tex_vertex_spirv_size,
-        game_particle_tex_vertex_msl,   game_particle_tex_vertex_msl_size, 0, 0);
-    SDL_GPUShader *tpf = load_shader(r->device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-        game_particle_tex_pixel_spirv,  game_particle_tex_pixel_spirv_size,
-        game_particle_tex_pixel_msl,    game_particle_tex_pixel_msl_size,  1, 0);
-    if (tpv && tpf)
-        r->texParticlePipeline = make_tex_particle_pipeline(r, tpv, tpf, sc);
-    if (tpv) SDL_ReleaseGPUShader(r->device, tpv);
-    if (tpf) SDL_ReleaseGPUShader(r->device, tpf);
 }
 
 void scene_render_gpu_set_hud_buffer(SceneRendererGPU *r, uint8 *buf, int w, int h)

@@ -121,6 +121,7 @@ set(ROLLER_GAME_NATIVE_SOURCES
     PROJECTS/ROLLER/crt_filter.c
     PROJECTS/ROLLER/game_render_hardware.c
     PROJECTS/ROLLER/scene_render_gpu.c
+    PROJECTS/ROLLER/scene_render_gpu_pipelines.c
     PROJECTS/ROLLER/rollercomms.c)
 
 set(ROLLER_GAME_WEB_SOURCES
