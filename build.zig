@@ -1505,6 +1505,61 @@ fn configureRenderQueue3DTests(
     );
     editor_renderer_switch_tests.dependOn(&run_editor_renderer_switch.step);
 
+    // GPU frame capture for hardware renderer regression checks. Linked like
+    // the E1-S8 acceptance, but it is a tool rather than a test: it needs a GPU
+    // and the retail tracks, so it is not part of `zig build test`. The step
+    // always installs the executable; with `-- ARGS` it also runs it once,
+    // with --assets defaulting to -Dassets-path.
+    const gpu_frame_capture_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    // Same rule as the game executable: in Debug the dependency libraries
+    // (SDL3_image among them) are built with the C sanitizer and reference
+    // its runtime, which only a sanitized root module links in.
+    gpu_frame_capture_mod.sanitize_c = if (optimize == .Debug) .full else .off;
+    gpu_frame_capture_mod.addCMacro("ROLLER_EDITOR_CORE", "1");
+    gpu_frame_capture_mod.addIncludePath(sdl.builder.path("include"));
+    gpu_frame_capture_mod.addIncludePath(sdl_image_source.builder.path("include"));
+    gpu_frame_capture_mod.addIncludePath(wildmidi.builder.path("include"));
+    gpu_frame_capture_mod.addIncludePath(libcdio.builder.path("include"));
+    gpu_frame_capture_mod.addIncludePath(libcdio.builder.path("zig-config"));
+    gpu_frame_capture_mod.addIncludePath(b.path("external/Nuklear-4.13.2"));
+    gpu_frame_capture_mod.addIncludePath(b.path("PROJECTS/ROLLER"));
+    gpu_frame_capture_mod.linkLibrary(sdl.artifact("SDL3"));
+    gpu_frame_capture_mod.linkLibrary(sdl_image.artifact("SDL3_image"));
+    gpu_frame_capture_mod.linkLibrary(wildmidi.artifact("wildmidi"));
+    gpu_frame_capture_mod.linkLibrary(libcdio.artifact("cdio"));
+    gpu_frame_capture_mod.addCSourceFiles(.{
+        .flags = c_flags,
+        .files = rollerCoreSources(b),
+    });
+    gpu_frame_capture_mod.addCSourceFiles(.{
+        .flags = c_flags,
+        .files = &.{
+            "tests/gpu_frame_capture.c",
+        },
+    });
+    const gpu_frame_capture_exe = b.addExecutable(.{
+        .name = "gpu_frame_capture",
+        .root_module = gpu_frame_capture_mod,
+    });
+    const install_gpu_frame_capture = b.addInstallArtifact(gpu_frame_capture_exe, .{});
+    const gpu_frame_capture_step = b.step(
+        "capture-gpu-frames",
+        "Build the GPU frame capture tool; with -- ARGS also run it (retail assets)",
+    );
+    gpu_frame_capture_step.dependOn(&install_gpu_frame_capture.step);
+    if (b.args) |args| {
+        const run_gpu_frame_capture = b.addRunArtifact(gpu_frame_capture_exe);
+        run_gpu_frame_capture.addArg("--assets");
+        run_gpu_frame_capture.addDirectoryArg(assets_path);
+        run_gpu_frame_capture.addArgs(args);
+        run_gpu_frame_capture.has_side_effects = true;
+        gpu_frame_capture_step.dependOn(&run_gpu_frame_capture.step);
+    }
+
     // E1-S9. The reload robustness soak. It is a retail acceptance like its
     // E1-S6..S8 siblings, but unlike them it also has to run on hosted CI, so
     // its track comes from -Dassets-path/-Dsoak-track rather than a fixed
