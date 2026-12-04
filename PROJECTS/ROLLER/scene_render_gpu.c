@@ -576,10 +576,17 @@ static void copy_readback_to_rgba(uint8 *pbyDst, Uint32 uiDstPitch,
     }
 }
 
+/* Mip levels for a w x h texture, counted down the SHORTER side, so the
+ * smallest level of a non-square texture is, for example, 2x1 for 128x64
+ * rather than 1x1. SDL 3.2.22's Vulkan SDL_GenerateMipmapsForGPUTexture sizes
+ * each blit as (width >> level) x (height >> level) without clamping to 1, so
+ * a level where the shorter side would reach 0 is never written and holds
+ * stale GPU memory (confirmed in the SDL source; the D3D12 path clamps). Equal
+ * to the full chain for square textures. */
 static Uint32 mip_level_count(int w, int h)
 {
     Uint32 n = 1;
-    Uint32 d = (Uint32)(w > h ? w : h);
+    Uint32 d = (Uint32)(w < h ? w : h);
     while (d > 1) { d >>= 1; n++; }
     return n;
 }
