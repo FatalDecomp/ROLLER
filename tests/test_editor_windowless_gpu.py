@@ -478,7 +478,7 @@ class EditorWindowlessGpuTests(unittest.TestCase):
         # Four paths today: build_mvp (through scene_render_gpu_build_vp),
         # scene_render_gpu_project_to_ndc, scene_render_gpu_quad_frustum_culled
         # and the label and pick projection in
-        # scene_render_gpu_quad_world_legacy. The floor keeps the scan from
+        # scene_gpu_debug_quad. The floor keeps the scan from
         # passing when it matches nothing; lower it only when paths are merged.
         self.assertGreaterEqual(len(paths), 4, sorted(paths))
 

@@ -6,7 +6,6 @@
 #include "menu_shaders.h"         /* menu_mesh_* — reused for car pipeline */
 #include "3d.h"                   /* wide_on */
 #include "roller.h"               /* ROLLERTryAcquireGPUSwapchainTexture */
-#include "png_writer.h"           /* RollerWriteRgbaPng -- "Pick Textures as PNG" debug export */
 #include <SDL3/SDL.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,10 +25,6 @@ extern int backwards;          /* drawtrk3.c: -1 = camera looks backward along t
 static const float g_sceneGpuShadeFactor[SCENE_GPU_SHADE_LEVELS] = {
     0.8f, 0.6f, 0.4f, 0.2f, 0.3f
 };
-
-/* Forward declaration: defined further down (near scene_render_gpu_quad_world_legacy),
- * used by scene_render_gpu_end_frame's "Pick Textures as PNG" export. */
-static void save_picked_texture_png(const SceneGPUTextureSlot *slot, int surfIdx, bool isPair);
 
 static uint32_t scene_gpu_texture_sort_key(SceneGPUTextureKeySource source, int owner, int index)
 {
@@ -477,7 +472,7 @@ SDL_GPUTexture *scene_render_gpu_get_flat_color_texture(SceneRendererGPU *r, int
  *   shift_y = (vpH/2 - ss*(199-centerY)) / (vpH/2)
  *   clip.y += shift_y * fV.z  →  each column j: mvp[j*4+1] += shift_y * mvp[j*4+3]
  */
-static float effective_screen_scale(const SceneRendererGPU *r, int viewportHeight)
+float effective_screen_scale(const SceneRendererGPU *r, int viewportHeight)
 {
     float screenScale = (float)r->proj.screenScale / 64.0f;
 
@@ -787,32 +782,6 @@ void scene_render_gpu_destroy(SceneRendererGPU *r)
     if (r->samplerNearest) SDL_ReleaseGPUSampler(r->device, r->samplerNearest);
     free(r);
 }
-
-/* --------------------------------------------------------------------------
- * Mouse surface-pick state
- * -------------------------------------------------------------------------- */
-static bool s_pt_in_tri(float qx, float qy,
-                         float ax, float ay, float bx, float by,
-                         float cx, float cy)
-{
-    float d1 = (qx-bx)*(ay-by) - (ax-bx)*(qy-by);
-    float d2 = (qx-cx)*(by-cy) - (bx-cx)*(qy-cy);
-    float d3 = (qx-ax)*(cy-ay) - (cx-ax)*(qy-ay);
-    return !((d1<0||d2<0||d3<0) && (d1>0||d2>0||d3>0));
-}
-static struct { bool active; int surfIdx; int surfaceFlags; char path[8]; float vZ;
-                float v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z, v3x, v3y, v3z;
-                bool uvValid; char uvType[16]; int uvTexId; bool flipV, efV, efH, p03L, row01Bot;
-                float cu0, cv0, cv2, bcross; bool isFloorLike; bool wzRowBot, wzSpans; bool useRowDetect;
-                int backwardsVal; float adjSum01, adjSum23; bool spansCC;
-                float camX, camY, camZ;
-                bool backTexApplied; float backDot; int backOrigIdx, backNewIdx;
-                bool uWindingFlip; float uWindingArea;
-                bool vSwap; float vNrmY;
-                bool splitAValid; float splitArea012, splitArea023;
-                float cv1, cv3;
-                float onx[4], ony[4]; bool ovalid[4]; } s_clickHit;
-static bool s_clickWasPending;
 
 /* A particle depth set by scene_render_gpu_set_particle_ndcz(_pervertex)
  * belongs to the next screen quad only. Once that quad is queued or dropped,
@@ -1694,17 +1663,7 @@ static void note_capacity_drops(SceneRendererGPU *r)
         r->capacityDropLogged = false;
         return;
     }
-    if (g_bRenderStatsLog) {
-        SceneGPUCapacityDrops *w = &r->capacityDropsStatsWindow;
-        w->worldQuadsVertexLimit       += d->worldQuadsVertexLimit;
-        w->worldQuadsDrawCmdLimit      += d->worldQuadsDrawCmdLimit;
-        w->carDraws                    += d->carDraws;
-        w->carShadowDraws              += d->carShadowDraws;
-        w->flatParticleQuads           += d->flatParticleQuads;
-        w->texParticleQuadsVertexLimit += d->texParticleQuadsVertexLimit;
-        w->texParticleQuadsRangeLimit  += d->texParticleQuadsRangeLimit;
-        r->capacityDropFramesStatsWindow++;
-    }
+    scene_gpu_debug_stats_add_capacity_drops(r);
     if (r->capacityDropLogged) return;
     r->capacityDropLogged = true;
     char szDrops[512];
@@ -1811,9 +1770,7 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
     r->texParticleVertCount  = 0;
     r->texParticleRangeCount = 0;
     r->hudSrcBuf         = NULL;
-    debug_overlay_surface_labels_reset();
-    s_clickHit.active = false;
-    s_clickWasPending = g_pendingClickQuery;
+    scene_gpu_debug_begin_frame();
     r->gpuFrameFailedThisFrame = false;
     r->cmdBuf = SDL_AcquireGPUCommandBuffer(r->device);
     /* Without a command buffer every flush and end_frame returns early, so
@@ -1843,47 +1800,7 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
     /* Before any exit below, so a dropped frame still reports its drops. */
     note_capacity_drops(r);
 
-    if (s_clickWasPending) {
-        if (s_clickHit.active) {
-            SDL_Log("PICK: %s idx=%d sf=0x%X vZ=%.1f v0xyz=(%.1f,%.1f,%.1f) v1xyz=(%.1f,%.1f,%.1f) v2xyz=(%.1f,%.1f,%.1f) v3xyz=(%.1f,%.1f,%.1f)",
-                    s_clickHit.path, s_clickHit.surfIdx,
-                    (unsigned)s_clickHit.surfaceFlags, (double)s_clickHit.vZ,
-                    (double)s_clickHit.v0x, (double)s_clickHit.v0y, (double)s_clickHit.v0z,
-                    (double)s_clickHit.v1x, (double)s_clickHit.v1y, (double)s_clickHit.v1z,
-                    (double)s_clickHit.v2x, (double)s_clickHit.v2y, (double)s_clickHit.v2z,
-                    (double)s_clickHit.v3x, (double)s_clickHit.v3y, (double)s_clickHit.v3z);
-            if (s_clickHit.uvValid)
-                SDL_Log("PICK-UV: %s tex=%d flipV=%d efV=%d efH=%d p03L=%d row01Bot=%d cu0=%.3f cv0=%.3f cv1=%.3f cv2=%.3f cv3=%.3f bcross=%.3f isFloorLike=%d wzRowBot=%d wzSpans=%d useRowDetect=%d backwards=%d adjSum01=%.4f adjSum23=%.4f spansCC=%d cam=(%.1f,%.1f,%.1f) backTexApplied=%d backDot=%.2f backOrigIdx=%d backNewIdx=%d uWindingFlip=%d uWindingArea=%.2f vSwap=%d vNrmY=%.2f splitAValid=%d splitArea012=%.2f splitArea023=%.2f",
-                        s_clickHit.uvType, s_clickHit.uvTexId,
-                        (int)s_clickHit.flipV, (int)s_clickHit.efV, (int)s_clickHit.efH,
-                        (int)s_clickHit.p03L, (int)s_clickHit.row01Bot,
-                        (double)s_clickHit.cu0, (double)s_clickHit.cv0, (double)s_clickHit.cv1,
-                        (double)s_clickHit.cv2, (double)s_clickHit.cv3,
-                        (double)s_clickHit.bcross, (int)s_clickHit.isFloorLike,
-                        (int)s_clickHit.wzRowBot, (int)s_clickHit.wzSpans,
-                        (int)s_clickHit.useRowDetect, s_clickHit.backwardsVal,
-                        (double)s_clickHit.adjSum01, (double)s_clickHit.adjSum23,
-                        (int)s_clickHit.spansCC,
-                        (double)s_clickHit.camX, (double)s_clickHit.camY, (double)s_clickHit.camZ,
-                        (int)s_clickHit.backTexApplied, (double)s_clickHit.backDot,
-                        s_clickHit.backOrigIdx, s_clickHit.backNewIdx,
-                        (int)s_clickHit.uWindingFlip, (double)s_clickHit.uWindingArea,
-                        (int)s_clickHit.vSwap, (double)s_clickHit.vNrmY,
-                        (int)s_clickHit.splitAValid, (double)s_clickHit.splitArea012, (double)s_clickHit.splitArea023);
-            if (g_bPickTexturesPNG && s_clickHit.uvValid
-                    && s_clickHit.uvTexId > 0 && s_clickHit.uvTexId < SCENE_GPU_MAX_TEXTURE_SLOTS) {
-                const SceneGPUTextureSlot *pickSlot = &r->texSlots[s_clickHit.uvTexId];
-                if (pickSlot->in_use) {
-                    bool isPair = s_clickHit.surfIdx >= 0 && s_clickHit.surfIdx < pickSlot->numTiles
-                               && pickSlot->pairTextures[s_clickHit.surfIdx] != NULL;
-                    save_picked_texture_png(pickSlot, s_clickHit.surfIdx, isPair);
-                }
-            }
-        } else
-            SDL_Log("PICK: no surface hit");
-        debug_overlay_pick_outline_set(s_clickHit.active, s_clickHit.onx, s_clickHit.ony, s_clickHit.ovalid);
-        g_pendingClickQuery = false;
-    }
+    scene_gpu_debug_pick_report(r);
 
     bool bReadback = pbyPixels != NULL;
     int nativeW = 0;
@@ -2649,63 +2566,7 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         r->gpuFrameFailureLogged = false;
     r->submitNs = SDL_GetTicksNS() - tHudPost;
 
-    /* Perf-investigation instrumentation (see g_bRenderStatsLog): draw-
-     * command/vertex counts per frame, running peaks since the renderer was
-     * created, and the ACTUAL GPU draw-call/bind counts after merging
-     * vertex-contiguous same-texture commands in draw_cmd_kind (drawcmds is
-     * just the queued metadata count, not the real GPU call count). Logged
-     * roughly once a second (not every frame) to stay readable while driving. */
-    if (r->drawCmdCount > r->peakDrawCmdCount) r->peakDrawCmdCount = r->drawCmdCount;
-    if (r->vertexCount  > r->peakVertexCount)  r->peakVertexCount  = r->vertexCount;
-    if (g_bRenderStatsLog) {
-        static int s_logCounter = 0;
-        if (++s_logCounter >= 60) {
-            s_logCounter = 0;
-            SDL_Log("RENDER STATS: drawcmds=%d verts=%d (peak dc=%d v=%d) "
-                     "gpu-draws=%d gpu-binds=%d",
-                     r->drawCmdCount, r->vertexCount,
-                     r->peakDrawCmdCount, r->peakVertexCount,
-                     r->gpuDrawCallsThisFrame, r->gpuBindsThisFrame);
-            SDL_Log("RENDER CPU TIME (ms): queue=%.3f sort/repack=%.3f "
-                     "upload=%.3f [vtx=%.3f(map-wait=%.3f) "
-                     "hud=%.3f(px=%d map-wait=%.3f convert=%.3f) sky=%.3f "
-                     "particle=%.3f texParticle=%.3f] draw=%.3f hud/post=%.3f "
-                     "submit=%.3f total=%.3f",
-                     r->queueNs             / 1000000.0,
-                     r->sortRepackNs        / 1000000.0,
-                     r->uploadNs            / 1000000.0,
-                     r->vertexUploadNs      / 1000000.0,
-                     r->vertexMapWaitNs     / 1000000.0,
-                     r->hudUploadNs         / 1000000.0,
-                     r->hudPixelCount,
-                     r->hudMapWaitNs        / 1000000.0,
-                     r->hudConvertNs        / 1000000.0,
-                     r->skyUploadNs         / 1000000.0,
-                     r->particleUploadNs    / 1000000.0,
-                     r->texParticleUploadNs / 1000000.0,
-                     r->drawNs              / 1000000.0,
-                     r->hudPostNs           / 1000000.0,
-                     r->submitNs            / 1000000.0,
-                     (r->queueNs + r->sortRepackNs + r->uploadNs
-                      + r->drawNs + r->hudPostNs + r->submitNs) / 1000000.0);
-            /* Capacity drops summed since the previous RENDER DROPS line
-             * (frames = frames with any drop; counts are rejected queue
-             * calls, see SceneGPUCapacityDrops). */
-            const SceneGPUCapacityDrops *pDropWin = &r->capacityDropsStatsWindow;
-            SDL_Log("RENDER DROPS: frames=%d worldQuads/vertices=%d "
-                     "worldQuads/drawcmds=%d carDraws=%d carShadowDraws=%d "
-                     "flatParticleQuads=%d texParticleQuads/vertices=%d "
-                     "texParticleQuads/ranges=%d",
-                     r->capacityDropFramesStatsWindow,
-                     pDropWin->worldQuadsVertexLimit, pDropWin->worldQuadsDrawCmdLimit,
-                     pDropWin->carDraws, pDropWin->carShadowDraws,
-                     pDropWin->flatParticleQuads,
-                     pDropWin->texParticleQuadsVertexLimit,
-                     pDropWin->texParticleQuadsRangeLimit);
-            r->capacityDropsStatsWindow      = (SceneGPUCapacityDrops){0};
-            r->capacityDropFramesStatsWindow = 0;
-        }
-    }
+    scene_gpu_debug_render_stats(r);
     return bFrameOk;
 }
 
@@ -3381,181 +3242,6 @@ SceneTextureHandle scene_render_gpu_get_texture_handle(const SceneRendererGPU *r
     return r->texIdxToHandle[tex_idx];
 }
 
-/* --------------------------------------------------------------------------
- * Texture UV map
- *
- * A global key→list map for comparing quad UV/XYZ data between GPU mode and
- * split-screen mode.  Key = SceneTextureHandle (int).  Enable by setting
- * Populated whenever g_bSurfaceLog is true. Call texture_uv_map_dump() to
- * print all collected entries, texture_uv_map_reset() to clear.
- * Only surface_uv_log records into the map (it carries the most data).
- * -------------------------------------------------------------------------- */
-typedef struct {
-    char     type[8];
-    int      texId;
-    int      surfIdx;
-    uint32   surfaceFlags;
-    bool     flipV, efV, efH;
-    bool     pair03Left, row01Bot;
-    float    cu0, cv0, cv2, bcross;
-    float    v0[3], v2[3];
-    float    sY[4];
-} TexUVEntry;
-
-#define TEX_UV_MAX_KEYS    64
-#define TEX_UV_MAX_ENTRIES 256
-
-typedef struct {
-    int        texId;
-    int        count;
-    TexUVEntry entries[TEX_UV_MAX_ENTRIES];
-} TexUVBucket;
-
-static TexUVBucket s_texUVMap[TEX_UV_MAX_KEYS];
-static int         s_texUVMapKeys = 0;
-
-void texture_uv_map_reset(void)
-{
-    SDL_memset(s_texUVMap, 0, sizeof(s_texUVMap));
-    s_texUVMapKeys = 0;
-}
-
-void texture_uv_map_dump(int texId, bool splitScreen)
-{
-    system("cls");
-    if (texId < 0)
-        SDL_Log("=== texture_uv_map: %d distinct texIds (filter=all) [%s] ===",
-                s_texUVMapKeys, splitScreen ? "split-screen" : "hardware");
-    else
-        SDL_Log("=== texture_uv_map: %d distinct texIds (filter tex=%d) [%s] ===",
-                s_texUVMapKeys, texId, splitScreen ? "split-screen" : "hardware");
-    for (int b = 0; b < TEX_UV_MAX_KEYS; b++) {
-        const TexUVBucket *bkt = &s_texUVMap[b];
-        if (bkt->count == 0) continue;
-        if (texId >= 0 && bkt->texId != texId) continue;
-        for (int i = 0; i < bkt->count; i++) {
-            const TexUVEntry *e = &bkt->entries[i];
-            SDL_Log("%s tex=%d idx=%d sf=0x%X flipV=%d efV=%d efH=%d"
-                    " p03L=%d row01Bot=%d cu0=%.3f cv0=%.3f cv2=%.3f bcross=%.3f"
-                    " | v0=(%.1f,%.1f,%.1f) v2=(%.1f,%.1f,%.1f)"
-                    " sY=(%.4f,%.4f,%.4f,%.4f)",
-                    e->type, e->texId, e->surfIdx, e->surfaceFlags,
-                    (int)e->flipV, (int)e->efV, (int)e->efH,
-                    (int)e->pair03Left, (int)e->row01Bot,
-                    (double)e->cu0, (double)e->cv0, (double)e->cv2,
-                    (double)e->bcross,
-                    (double)e->v0[0], (double)e->v0[1], (double)e->v0[2],
-                    (double)e->v2[0], (double)e->v2[1], (double)e->v2[2],
-                    (double)e->sY[0], (double)e->sY[1],
-                    (double)e->sY[2], (double)e->sY[3]);
-        }
-    }
-    SDL_Log("=== end texture_uv_map ===");
-}
-
-static void texture_uv_log(const char *type, int surfIdx, int surfaceFlags,
-                            bool flipV, bool efV, bool efH, const char *extra)
-{
-    if (!g_bSurfaceLog) return;
-    if (g_iSurfaceLogId < -1) return;
-    if (g_iSurfaceLogId >= 0 && surfIdx != g_iSurfaceLogId) return;
-    /* Only throttle when logging every surface (id == -1) -- that can be
-     * thousands of calls/frame. Once narrowed to one specific id, the
-     * throttle actively hides the exact instance being investigated: it's a
-     * fixed periodic sample, so a tile that's consistently queued in the
-     * same relative order every frame can permanently miss every boundary
-     * and never get logged at all. */
-    if (g_iSurfaceLogId < 0) {
-        static uint32 s_n = 0;
-        if ((s_n++ & 0xFF) != 0) return;
-    }
-    SDL_Log("%s idx=%d sf=0x%X flipV=%d efV=%d efH=%d%s",
-            type, surfIdx, surfaceFlags, (int)flipV, (int)efV, (int)efH, extra);
-}
-/* Staged copy of the most recent surface_uv_log() call within the current
- * quad, so the click-hit code (later in scene_render_gpu_quad_world_legacy,
- * after cu[]/cv[] are finalized) can attach it to the PICK log regardless of
- * whether g_bSurfaceLog is enabled. Reset per-quad by the caller so a quad
- * type that never calls surface_uv_log (e.g. cloud) doesn't leak stale data
- * from a previous quad into its PICK line. */
-static struct { bool valid; char type[16]; int texId; bool flipV, efV, efH, p03L, row01Bot;
-                float cu0, cv0, cv2, bcross; bool isFloorLike;
-                bool wzRowBot, wzSpans; bool useRowDetect;
-                int backwardsVal; float adjSum01, adjSum23; bool spansCC;
-                float camX, camY, camZ;
-                bool backTexApplied; float backDot; int backOrigIdx, backNewIdx;
-                bool uWindingFlip; float uWindingArea;
-                bool vSwap; float vNrmY;
-                bool splitAValid; float splitArea012, splitArea023;
-                float cv1, cv3; } s_lastUV;
-
-static void surface_uv_log(const char *type, int texId, int surfIdx, int surfaceFlags,
-                                  bool flipV, bool efV, bool efH,
-                                  bool pair03Left, bool row01Bot,
-                                  float cu0, float cv0, float cv2, float bcross,
-                                  float v0x, float v0y, float v0z,
-                                  float v2x, float v2y, float v2z,
-                                  float sY0, float sY1, float sY2, float sY3)
-{
-    s_lastUV.valid    = true;
-    SDL_strlcpy(s_lastUV.type, type, sizeof(s_lastUV.type));
-    s_lastUV.texId    = texId;
-    s_lastUV.flipV    = flipV;
-    s_lastUV.efV      = efV;
-    s_lastUV.efH      = efH;
-    s_lastUV.p03L     = pair03Left;
-    s_lastUV.row01Bot = row01Bot;
-    s_lastUV.cu0      = cu0;
-    s_lastUV.cv0      = cv0;
-    s_lastUV.cv2      = cv2;
-    s_lastUV.bcross   = bcross;
-
-    char extra[192];
-    SDL_snprintf(extra, sizeof(extra),
-                 " tex=%d p03L=%d row01Bot=%d cu0=%.3f cv0=%.3f cv2=%.3f bcross=%.3f"
-                 " | v0xyz=(%.1f,%.1f,%.1f) v2xyz=(%.1f,%.1f,%.1f)"
-                 " sY01=(%.4f,%.4f) sY23=(%.4f,%.4f)",
-                 texId, (int)pair03Left, (int)row01Bot,
-                 (double)cu0, (double)cv0, (double)cv2, (double)bcross,
-                 (double)v0x, (double)v0y, (double)v0z,
-                 (double)v2x, (double)v2y, (double)v2z,
-                 (double)sY0, (double)sY1, (double)sY2, (double)sY3);
-    texture_uv_log(type, surfIdx, surfaceFlags, flipV, efV, efH, extra);
-
-    if (!g_bSurfaceLog) return;
-    /* Find or create a bucket for this texId. */
-    TexUVBucket *bkt = NULL;
-    for (int b = 0; b < s_texUVMapKeys; b++) {
-        if (s_texUVMap[b].texId == texId) { bkt = &s_texUVMap[b]; break; }
-    }
-    if (!bkt && s_texUVMapKeys < TEX_UV_MAX_KEYS) {
-        bkt = &s_texUVMap[s_texUVMapKeys++];
-        bkt->texId = texId;
-        bkt->count = 0;
-    }
-    if (!bkt) return;
-    /* Dedup: skip if a quad with the same world position is already recorded.
-     * Each tile has a unique v0 position, so this catches same-tile repeats
-     * across multiple frames without discarding tiles that differ in UV. */
-    for (int i = 0; i < bkt->count; i++) {
-        const TexUVEntry *x = &bkt->entries[i];
-        if (x->v0[0] == v0x && x->v0[1] == v0y && x->v0[2] == v0z) return;
-    }
-    if (bkt->count < TEX_UV_MAX_ENTRIES) {
-        TexUVEntry *e = &bkt->entries[bkt->count++];
-        SDL_strlcpy(e->type, type, sizeof(e->type));
-        e->texId        = texId;
-        e->surfIdx      = surfIdx;
-        e->surfaceFlags = surfaceFlags;
-        e->flipV        = flipV;   e->efV = efV;   e->efH = efH;
-        e->pair03Left   = pair03Left; e->row01Bot = row01Bot;
-        e->cu0 = cu0; e->cv0 = cv0; e->cv2 = cv2; e->bcross = bcross;
-        e->v0[0] = v0x; e->v0[1] = v0y; e->v0[2] = v0z;
-        e->v2[0] = v2x; e->v2[1] = v2y; e->v2[2] = v2z;
-        e->sY[0] = sY0; e->sY[1] = sY1; e->sY[2] = sY2; e->sY[3] = sY3;
-    }
-}
-
 /* Cheap frustum cull: true if all 4 vertices are behind the camera, or all 4
  * fall outside the same side of the horizontal/vertical view cone.
  *
@@ -3628,11 +3314,15 @@ static bool scene_render_gpu_quad_frustum_culled(const SceneRendererGPU *r,
  * function's dispatcher for which case calls which.
  * -------------------------------------------------------------------------- */
 
-static void compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+/* Returns true when the quad is drawn as triangles (0,1,2) and (0,2,3), false
+ * for (1,2,3) and (1,3,0). Only a floor-like CONCAVE quad can return false
+ * (see the diagonal test below). */
+static bool compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts[4],
                                int surfaceFlags, SceneTextureHandle texture, int surfIdx,
                                bool isBuilding, bool flipH, float uMaxN, float vMaxN,
-                               float cu[4], float cv[4])
+                               float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
+    bool splitAValid = true;
     /* Both wall families use the same Standard winding: v0=TL, v1=TR, v2=BR, v3=BL.
      * The world-Z discriminant distinguishes them:
      *   Z-facing (Standard branch, layoutB=false): wall runs along world-X; all four
@@ -3718,8 +3408,10 @@ static void compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts
         uWindingArea = (verts[0].x + verts[3].x) - (verts[1].x + verts[2].x);
         if (uWindingArea < 0.0f) uWindingFlip = true;
     }
-    s_lastUV.uWindingArea = uWindingArea;
-    s_lastUV.uWindingFlip = uWindingFlip;
+    if (diag) {
+        diag->uWindingArea = uWindingArea;
+        diag->uWindingFlip = uWindingFlip;
+    }
     float uT = (effectiveFlipH != uWindingFlip) ? 0.0f  : uMaxN;
     float uB = (effectiveFlipH != uWindingFlip) ? uMaxN : 0.0f;
     cu[0] = uT; cu[3] = uT;
@@ -3740,11 +3432,13 @@ static void compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts
              * difference is real but not the cause of that bug (a separate
              * texture-selection issue, since fixed -- see wallFrontFacing in the main
              * function). Kept as a diagnostic only. */
-            float vex1x = verts[1].x-verts[0].x, vex1z = verts[1].z-verts[0].z;
-            float vex2x = verts[3].x-verts[0].x, vex2z = verts[3].z-verts[0].z;
-            float vnrmY = vex1z*vex2x - vex1x*vex2z;
-            s_lastUV.vSwap = false;
-            s_lastUV.vNrmY = vnrmY;
+            if (diag) {
+                float vex1x = verts[1].x-verts[0].x, vex1z = verts[1].z-verts[0].z;
+                float vex2x = verts[3].x-verts[0].x, vex2z = verts[3].z-verts[0].z;
+                float vnrmY = vex1z*vex2x - vex1x*vex2z;
+                diag->vSwap = false;
+                diag->vNrmY = vnrmY;
+            }
         }
 
         /* V assigned by fixed vertex index (v0,v1=top; v2,v3=bottom) with
@@ -3802,9 +3496,12 @@ static void compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts
             float sArea012 = GPU_CROSS2(sgsx[0],sgsy[0], sgsx[1],sgsy[1], sgsx[2],sgsy[2]);
             float sArea023 = GPU_CROSS2(sgsx[0],sgsy[0], sgsx[2],sgsy[2], sgsx[3],sgsy[3]);
             #undef GPU_CROSS2
-            s_lastUV.splitAValid  = (sArea012 >= 0.0f) == (sArea023 >= 0.0f);
-            s_lastUV.splitArea012 = sArea012;
-            s_lastUV.splitArea023 = sArea023;
+            splitAValid = (sArea012 >= 0.0f) == (sArea023 >= 0.0f);
+            if (diag) {
+                diag->splitAValid  = splitAValid;
+                diag->splitArea012 = sArea012;
+                diag->splitArea023 = sArea023;
+            }
         }
     } else {
         float vL = (col01Left != effectiveFlipV) ? 0.0f  : vMaxN;
@@ -3813,21 +3510,24 @@ static void compute_uv_pair_x(SceneRendererGPU *r, const SceneRenderVertex verts
         cv[0] = vL; cv[1] = vL;
         cv[2] = vR; cv[3] = vR;
     }
-    s_lastUV.cv1 = cv[1];
-    s_lastUV.cv3 = cv[3];
-    surface_uv_log("PAIR-X", texture, surfIdx, surfaceFlags,
+    if (diag) {
+        diag->cv1 = cv[1];
+        diag->cv3 = cv[3];
+    }
+    scene_gpu_debug_surface_uv_log(diag, "PAIR-X", texture, surfIdx, surfaceFlags,
                    flipV, effectiveFlipV, effectiveFlipH,
                    col01Left, false,
                    cu[0], cv[0], cv[2], 0.0f,
                          verts[0].x, verts[0].y, verts[0].z,
                          verts[2].x, verts[2].y, verts[2].z,
                          sY[0], sY[1], sY[2], sY[3]);
+    return splitAValid;
 }
 
 static void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts[4],
                                int surfaceFlags, SceneTextureHandle texture, int surfIdx,
                                bool isBuilding, bool flipH, float uMaxN, float vMaxN,
-                               float cu[4], float cv[4])
+                               float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     const float (*M)[3] = r->proj.view;
     float vX[4], vY[4], vZ[4];
@@ -3869,13 +3569,13 @@ static void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts
      * floor/wall classification already proven in GEN-BFHF (isFloorLike), to check
      * whether idx=14's row01IsBottom failures correlate with geometrically flat
      * (floor/ceiling-like) instances of this tile rather than true sloped walls. */
-    {
+    if (diag) {
         float dex1x = verts[1].x - verts[0].x, dex1y = verts[1].y - verts[0].y, dex1z = verts[1].z - verts[0].z;
         float dex2x = verts[3].x - verts[0].x, dex2y = verts[3].y - verts[0].y, dex2z = verts[3].z - verts[0].z;
         float dnrmX = dex1y*dex2z - dex1z*dex2y;
         float dnrmY = dex1z*dex2x - dex1x*dex2z;
         float dnrmZ = dex1x*dex2y - dex1y*dex2x;
-        s_lastUV.isFloorLike = fabsf(dnrmZ) > sqrtf(dnrmX*dnrmX + dnrmY*dnrmY);
+        diag->isFloorLike = fabsf(dnrmZ) > sqrtf(dnrmX*dnrmX + dnrmY*dnrmY);
     }
     /* Diagnostic only (not yet used to change behavior): candidate world-space,
      * camera-orientation-invariant replacement for row01IsBottom/spansCameraCenter.
@@ -3885,13 +3585,13 @@ static void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts
      * wzRowBot should stay stable under rotation where row01IsBottom does not. Logged
      * alongside row01Bot to compare across every already-confirmed-working pair surface
      * before considering a switch. */
-    {
+    if (diag) {
         float rowZ01 = (verts[0].z + verts[1].z) * 0.5f;
         float rowZ23 = (verts[2].z + verts[3].z) * 0.5f;
-        s_lastUV.wzRowBot = rowZ01 < rowZ23;
+        diag->wzRowBot = rowZ01 < rowZ23;
         bool camBelow01 = (r->camera.viewZ - rowZ01) < 0.0f;
         bool camBelow23 = (r->camera.viewZ - rowZ23) < 0.0f;
-        s_lastUV.wzSpans = camBelow01 != camBelow23;
+        diag->wzSpans = camBelow01 != camBelow23;
     }
     /* Clamp vZ to a minimum of 80 before the perspective divide here
      * (mirrors GEN-BFHF and SW's fProjectedZ clamp) -- the plain sX/sY
@@ -3988,12 +3688,14 @@ static void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts
         /* No `backwards` flip here -- see comment above. */
         row01IsBottom = (adjSY[0]+adjSY[1]) < (adjSY[2]+adjSY[3]);
     }
-    s_lastUV.backwardsVal = backwards;
-    s_lastUV.adjSum01 = adjSY[0]+adjSY[1];
-    s_lastUV.adjSum23 = adjSY[2]+adjSY[3];
-    s_lastUV.camX = r->camera.viewX;
-    s_lastUV.camY = r->camera.viewY;
-    s_lastUV.camZ = r->camera.viewZ;
+    if (diag) {
+        diag->backwardsVal = backwards;
+        diag->adjSum01 = adjSY[0]+adjSY[1];
+        diag->adjSum23 = adjSY[2]+adjSY[3];
+        diag->camX = r->camera.viewX;
+        diag->camY = r->camera.viewY;
+        diag->camZ = r->camera.viewZ;
+    }
     /* Use row01IsBottom when BF non-CONCAVE (effectiveFlipV): the BF vertex
      * swap changes which screen-row v0 occupies without changing SW's startsy[0],
      * so screen-row detection is required to keep sign content visible.
@@ -4006,17 +3708,21 @@ static void compute_uv_pair_z(SceneRendererGPU *r, const SceneRenderVertex verts
     bool useRowDetect = (effectiveFlipV || spansCameraCenter)
                         && !flipV
                         && (surfaceFlags & SURFACE_FLAG_CONCAVE) == 0;
-    s_lastUV.useRowDetect = useRowDetect;
-    s_lastUV.spansCC = spansCameraCenter;
+    if (diag) {
+        diag->useRowDetect = useRowDetect;
+        diag->spansCC = spansCameraCenter;
+    }
     for (int k = 0; k < 4; k++) {
         bool isBottom = useRowDetect
                             ? (row01IsBottom ? (k==0||k==1) : (k==2||k==3))
                             : (k==2||k==3);
         cv[k] = (isBottom != effectiveFlipV) ? vMaxN : 0.0f;
     }
-    s_lastUV.cv1 = cv[1];
-    s_lastUV.cv3 = cv[3];
-    surface_uv_log("PAIR-Z", texture, surfIdx, surfaceFlags,
+    if (diag) {
+        diag->cv1 = cv[1];
+        diag->cv3 = cv[3];
+    }
+    scene_gpu_debug_surface_uv_log(diag, "PAIR-Z", texture, surfIdx, surfaceFlags,
                    flipV, effectiveFlipV, effectiveFlipH,
                    pair03Left, row01IsBottom,
                    cu[0], cv[0], cv[2], s_bcross,
@@ -4050,7 +3756,7 @@ static void compute_uv_cloud(int surfaceFlags, bool flipH, float uMaxN, float vM
 static void compute_uv_building(const SceneRenderVertex verts[4], int surfaceFlags,
                                  SceneTextureHandle texture, int surfIdx,
                                  bool flipH, float uMaxN, float vMaxN,
-                                 float cu[4], float cv[4])
+                                 float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* Buildings (SURFACE_FLAG_BUILDING / SUBDIVIDE_TYPE_BUILDING):
      * atlas tiles are stored right-way-up; FLIP_VERT must not be applied
@@ -4062,7 +3768,7 @@ static void compute_uv_building(const SceneRenderVertex verts[4], int surfaceFla
         bool isBottom = (k == 2 || k == 3);
         cv[k] = isBottom ? vMaxN : 0.0f;
     }
-    surface_uv_log("BLDG", texture, surfIdx, surfaceFlags,
+    scene_gpu_debug_surface_uv_log(diag, "BLDG", texture, surfIdx, surfaceFlags,
                    false, false, flipH, false, false,
                    cu[0], cv[0], cv[2], 0.0f,
                    verts[0].x, verts[0].y, verts[0].z,
@@ -4073,7 +3779,7 @@ static void compute_uv_building(const SceneRenderVertex verts[4], int surfaceFla
 static void compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
                              SceneTextureHandle texture, int surfIdx,
                              bool flipH, float uMaxN, float vMaxN,
-                             float cu[4], float cv[4])
+                             float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* Roadside signs / adverts (SUBDIVIDE_TYPE_SIGN = 667):
      * same winding convention as general track surfaces; honour FLIP_VERT. */
@@ -4085,7 +3791,7 @@ static void compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
         bool isBottom = (k == 2 || k == 3);
         cv[k] = (isBottom != flipV) ? vMaxN : 0.0f;
     }
-    surface_uv_log("SIGN", texture, surfIdx, surfaceFlags,
+    scene_gpu_debug_surface_uv_log(diag, "SIGN", texture, surfIdx, surfaceFlags,
                    flipV, flipV, flipH, false, false,
                    cu[0], cv[0], cv[2], 0.0f,
                    verts[0].x, verts[0].y, verts[0].z,
@@ -4096,7 +3802,7 @@ static void compute_uv_sign(const SceneRenderVertex verts[4], int surfaceFlags,
 static void compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfaceFlags,
                                       SceneTextureHandle texture, int surfIdx,
                                       bool flipH, float uMaxN, float vMaxN,
-                                      float cu[4], float cv[4])
+                                      float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* Non-pair walls: isWall=true but usePair=false (pair texture not
      * loaded for this tile index).  Single-tile fallback; honour FLIP_VERT. */
@@ -4108,7 +3814,7 @@ static void compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfa
         bool isBottom = (k == 2 || k == 3);
         cv[k] = (isBottom != flipV) ? vMaxN : 0.0f;
     }
-    surface_uv_log("WALL", texture, surfIdx, surfaceFlags,
+    scene_gpu_debug_surface_uv_log(diag, "WALL", texture, surfIdx, surfaceFlags,
                    flipV, flipV, flipH, false, false,
                    cu[0], cv[0], cv[2], 0.0f,
                    verts[0].x, verts[0].y, verts[0].z,
@@ -4119,7 +3825,7 @@ static void compute_uv_wall_fallback(const SceneRenderVertex verts[4], int surfa
 static void compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4],
                            int surfaceFlags, SceneTextureHandle texture, int surfIdx,
                            bool flipH, float uMaxN, float vMaxN,
-                           float cu[4], float cv[4])
+                           float cu[4], float cv[4], SceneGPUUVDiag *diag)
 {
     /* General track surfaces: road, ground, mountain sides, concrete
      * barrier walls (non-pair, non-TEXTURE_PAIR), fences, and everything
@@ -4183,89 +3889,12 @@ static void compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts[4]
         bool isBottom = (k == 2 || k == 3);
         cv[k] = (isBottom != flipV) ? vMaxN : 0.0f;
     }
-    surface_uv_log("GEN", texture, surfIdx, surfaceFlags,
+    scene_gpu_debug_surface_uv_log(diag, "GEN", texture, surfIdx, surfaceFlags,
                    flipV, flipV, flipH, false, false,
                    cu[0], cv[0], cv[2], bfCross,
                    verts[0].x, verts[0].y, verts[0].z,
                    verts[2].x, verts[2].y, verts[2].z,
                    0.0f, 0.0f, 0.0f, 0.0f);
-}
-
-/* --------------------------------------------------------------------------
- * "Pick Textures as PNG" debug export
- *
- * Writes the atlas region for a picked surface's tile (or tile pair) out as a
- * PNG next to the exe, in a TEXTURES/ subfolder, prefixed "debug_" -- lets a
- * picked surface's actual texture content be inspected directly instead of
- * inferred from UV/behavior alone. Mirrors the exact pair-tile layout used
- * when building pairTextures[] in scene_render_gpu_load_texture (tile N+1
- * read at its natural row-major position, wrapping to the next row's first
- * column when N is the last column in its row -- matches SW's real flat-
- * memory read exactly).
- * -------------------------------------------------------------------------- */
-static void save_picked_texture_png(const SceneGPUTextureSlot *slot, int surfIdx, bool isPair)
-{
-    if (!slot || !slot->atlasRgbaCopy) return;
-    if (surfIdx < 0 || surfIdx >= slot->numTiles) return;
-
-    int tileSize    = slot->tileSize;
-    int tilesPerRow = slot->tilesPerRow;
-    int atlasW      = slot->atlasWidth;
-    int col_n       = surfIdx % tilesPerRow;
-    int row_n       = surfIdx / tilesPerRow;
-    int outW        = isPair ? 2 * tileSize : tileSize;
-
-    uint8 *buf = malloc((size_t)outW * tileSize * 4);
-    if (!buf) return;
-
-    /* Matches SW's real flat-memory read exactly (see the comment above the
-     * pairTextures[] build in scene_render_gpu_load_texture): non-last-column
-     * tiles map cleanly onto tile N+1's own block, but a last-column tile's
-     * "right" read is actually tile (row_n, col=0) shifted down one row,
-     * with only the bottom row spilling into tile (row_n+1, col=0). */
-    int col_r = (surfIdx + 1) % tilesPerRow;
-    int row_r = (surfIdx + 1) / tilesPerRow;
-    bool lastCol = (col_n == tilesPerRow - 1);
-    for (int y = 0; y < tileSize; y++) {
-        int srcRowL = row_n * tileSize + y;
-        int srcRowR, srcColR;
-        if (lastCol) {
-            if (y < tileSize - 1) { srcRowR = row_n * tileSize + (y + 1); srcColR = 0; }
-            else                  { srcRowR = (row_n + 1) * tileSize;    srcColR = 0; }
-        } else {
-            srcRowR = row_r * tileSize + y;
-            srcColR = col_r * tileSize;
-        }
-        for (int x = 0; x < tileSize; x++) {
-            size_t srcOff = ((size_t)srcRowL * atlasW + col_n * tileSize + x) * 4;
-            size_t dstOff = ((size_t)y * outW + x) * 4;
-            memcpy(&buf[dstOff], &slot->atlasRgbaCopy[srcOff], 4);
-        }
-        if (isPair) {
-            for (int x = 0; x < tileSize; x++) {
-                size_t srcOff = ((size_t)srcRowR * atlasW + srcColR + x) * 4;
-                size_t dstOff = ((size_t)y * outW + tileSize + x) * 4;
-                memcpy(&buf[dstOff], &slot->atlasRgbaCopy[srcOff], 4);
-            }
-        }
-    }
-
-    const char *base = SDL_GetBasePath();
-    char dir[512];
-    SDL_snprintf(dir, sizeof(dir), "%sTEXTURES", base ? base : "");
-    SDL_CreateDirectory(dir);
-
-    char path[560];
-    SDL_snprintf(path, sizeof(path), "%s/debug_tile_%d%s.png", dir, surfIdx, isPair ? "_pair" : "");
-    int rc = RollerWriteRgbaPng(path, buf, outW, tileSize);
-    bool lastColLog = isPair && (col_n == tilesPerRow - 1);
-    if (rc == 0)
-        SDL_Log("PICK-PNG: wrote %s (%dx%d) col=%d row=%d tilesPerRow=%d lastCol=%d",
-                path, outW, tileSize, col_n, row_n, tilesPerRow, (int)lastColLog);
-    else
-        SDL_Log("PICK-PNG: FAILED to write %s (rc=%d)", path, rc);
-
-    free(buf);
 }
 
 /* --------------------------------------------------------------------------
@@ -4303,31 +3932,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         return;
     }
     if (scene_render_gpu_quad_frustum_culled(r, verts)) return;
-    s_lastUV.valid = false;
-    s_lastUV.isFloorLike = false;
-    s_lastUV.wzRowBot = false;
-    s_lastUV.wzSpans = false;
-    s_lastUV.useRowDetect = false;
-    s_lastUV.backwardsVal = 0;
-    s_lastUV.adjSum01 = 0.0f;
-    s_lastUV.adjSum23 = 0.0f;
-    s_lastUV.spansCC = false;
-    s_lastUV.camX = 0.0f;
-    s_lastUV.camY = 0.0f;
-    s_lastUV.camZ = 0.0f;
-    s_lastUV.backTexApplied = false;
-    s_lastUV.backDot = 0.0f;
-    s_lastUV.backOrigIdx = -1;
-    s_lastUV.backNewIdx = -1;
-    s_lastUV.uWindingFlip = false;
-    s_lastUV.uWindingArea = 0.0f;
-    s_lastUV.vSwap = false;
-    s_lastUV.vNrmY = 0.0f;
-    s_lastUV.splitAValid = true;
-    s_lastUV.splitArea012 = 0.0f;
-    s_lastUV.splitArea023 = 0.0f;
-    s_lastUV.cv1 = 0.0f;
-    s_lastUV.cv3 = 0.0f;
+    /* Per-quad UV diagnostics for the surface pick; NULL when no pick is
+     * pending. Never read by anything that decides what is drawn. */
+    SceneGPUUVDiag uvDiag;
+    SceneGPUUVDiag *diag = scene_gpu_debug_uv_diag_begin(&uvDiag);
 
     /* building.c always passes SCENE_RENDER_SUBDIVIDE_TYPE_SIGN for both real advert
      * signs and untextured background-city buildings.  It sets SURFACE_FLAG_GPU_IS_SIGN
@@ -4416,8 +4024,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
                   + bnrmZ*(r->camera.viewZ - verts[0].z);
             isBackFacing = cross < 0.0f;
         }
-        s_lastUV.backDot = cross;
-        s_lastUV.backOrigIdx = surfIdx;
+        if (diag) {
+            diag->backDot = cross;
+            diag->backOrigIdx = surfIdx;
+        }
         if (isBackFacing) {
             int newType = texture_back[256 * slot->tex_idx + surfIdx];
             int newIdx  = newType & SURFACE_MASK_TEXTURE_INDEX;
@@ -4437,8 +4047,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
                     isBackTexSign = true;
             }
         }
-        s_lastUV.backTexApplied = isBackTexSign;
-        s_lastUV.backNewIdx = surfIdx;
+        if (diag) {
+            diag->backTexApplied = isBackTexSign;
+            diag->backNewIdx = surfIdx;
+        }
     }
 
     /* Wall pair textures only apply to non-building track surfaces. */
@@ -4483,18 +4095,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         } else {
             if (isWall && surfIdx >= 0 && surfIdx < slot->numTiles
                        && !slot->pairTextures[surfIdx]) {
-                /* PAIR-MISS: fires when a wall surface expects a pair texture but the
-                 * atlas had no adjacent tile to pair with for this surfIdx.  Useful for
-                 * spotting tiles where the pair upload was skipped (out-of-bounds, odd
-                 * tile at end of row, etc.) so the wall falls back to the single tile. */
-                static uint32 s_pairMissLogged = 0;
-                if (!(s_pairMissLogged & (1u << (surfIdx & 31)))) {
-                    s_pairMissLogged |= 1u << (surfIdx & 31);
-                    SDL_Log("PAIR-MISS: sf=0x%X surfIdx=%d tileSize=%d numTiles=%d "
-                            "v0=(%.0f,%.0f,%.0f)",
-                            surfaceFlags, surfIdx, slot->tileSize, slot->numTiles,
-                            (double)verts[0].x, (double)verts[0].y, (double)verts[0].z);
-                }
+                scene_gpu_debug_log_pair_miss(slot, surfaceFlags, surfIdx, verts);
             }
             if (surfIdx >= 0 && surfIdx < slot->numTiles) {
                 gpuTex = slot->tileTextures[surfIdx];
@@ -4592,6 +4193,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         kind = SCENE_GPU_DRAW_OPAQUE;
 
     float cu[4], cv[4];
+    bool splitAValid = true; /* triangulation diagonal, see compute_uv_pair_x */
     if (isTrackDarken && r->emulateSoftwareTrackDarkenBorder) {
         cu[0] = 0.0f; cv[0] = 0.0f;
         cu[1] = 1.0f; cv[1] = 0.0f;
@@ -4626,187 +4228,26 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
              *     another → |v0.z-v3.z|=0, |v0.z-v1.z|>0 → 0<dz = true. */
             bool layoutB = fabsf(verts[0].z - verts[3].z) < fabsf(verts[0].z - verts[1].z);
             if (layoutB)
-                compute_uv_pair_x(r, verts, surfaceFlags, texture, surfIdx,
-                                   isBuilding, flipH, uMaxN, vMaxN, cu, cv);
+                splitAValid = compute_uv_pair_x(r, verts, surfaceFlags, texture, surfIdx,
+                                   isBuilding, flipH, uMaxN, vMaxN, cu, cv, diag);
             else
                 compute_uv_pair_z(r, verts, surfaceFlags, texture, surfIdx,
-                                   isBuilding, flipH, uMaxN, vMaxN, cu, cv);
+                                   isBuilding, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else if (isCloud) {
             compute_uv_cloud(surfaceFlags, flipH, uMaxN, vMaxN, cu, cv);
         } else if (isBuilding) {
-            compute_uv_building(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv);
+            compute_uv_building(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else if (isSign) {
-            compute_uv_sign(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv);
+            compute_uv_sign(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else if (isWall) {
-            compute_uv_wall_fallback(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv);
+            compute_uv_wall_fallback(verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         } else {
-            compute_uv_gen(r, verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv);
+            compute_uv_gen(r, verts, surfaceFlags, texture, surfIdx, flipH, uMaxN, vMaxN, cu, cv, diag);
         }
     }
 
-    {
-        const bool *_kb = SDL_GetKeyboardState(NULL);
-        bool _showLabels = g_bSurfaceDebugViz
-                        || (g_bShiftTextureIds
-                            && (_kb[SDL_SCANCODE_LSHIFT] || _kb[SDL_SCANCODE_RSHIFT]));
-        if ((_showLabels && !isCloud) || s_clickWasPending) {
-            bool bIsPair = !isFlatColor && isWall && slot
-                         && slot->pairTextures[surfIdx];
-            const char *pPath = isFlatColor ? "flat"
-                              : bIsPair     ? "pair"
-                              : isCloud     ? "cloud"
-                              : isBuilding  ? "bldg"
-                              : isSign      ? "sign"
-                              : isWall      ? "wall"
-                              :               "gen";
-            const float (*M)[3] = r->proj.view;
-            int vpW = r->viewportW > 0 ? r->viewportW : 640;
-            int vpH = r->viewportH > 0 ? r->viewportH : 400;
-            float ss   = effective_screen_scale(r, vpH);
-            float fovX = 2.0f * r->camera.fovScale * g_fFovMultiplier * ss / (float)vpW;
-            float fovY = 2.0f * r->camera.fovScale * g_fFovMultiplier * ss / (float)vpH;
-            /* Vertical center correction, matching build_mvp's shift_y exactly:
-             * SW's horizon sits at ss*(199-centerY) screen rows from the top, not
-             * necessarily at vpH/2. The simplified (1 - fovY*vY/vZ)*0.5 formula
-             * below implicitly assumes the horizon IS at vpH/2, so without this
-             * offset labels and pick outlines land consistently above the true
-             * geometry. */
-            float horizon_y = ss * (199.0f - (float)r->proj.centerY);
-            float shiftY     = ((float)vpH * 0.5f - horizon_y) / ((float)vpH * 0.5f);
-
-            if (_showLabels && !isCloud) {
-                /* Project quad centre to normalised viewport [0,1]. */
-                float wx = (verts[0].x+verts[1].x+verts[2].x+verts[3].x)*0.25f;
-                float wy = (verts[0].y+verts[1].y+verts[2].y+verts[3].y)*0.25f;
-                float wz = (verts[0].z+verts[1].z+verts[2].z+verts[3].z)*0.25f;
-                float ddx = wx-r->camera.viewX, ddy = wy-r->camera.viewY, ddz = wz-r->camera.viewZ;
-                float vX = ddx*M[0][0]+ddy*M[1][0]+ddz*M[2][0];
-                float vY = ddx*M[0][1]+ddy*M[1][1]+ddz*M[2][1];
-                float vZ = ddx*M[0][2]+ddy*M[1][2]+ddz*M[2][2];
-                if (vZ > 0.5f && vZ < 10000.0f) {
-                    float iz = 1.0f / vZ;
-                    float nx = (1.0f + fovX * vX * iz) * 0.5f;
-                    float ny = (1.0f - fovY * vY * iz) * 0.5f - shiftY * 0.5f;
-                    if (nx >= -0.1f && nx <= 1.1f && ny >= -0.1f && ny <= 1.1f) {
-                        char szLabel[128];
-                        int n = snprintf(szLabel, sizeof(szLabel), "%s t:%d", pPath, surfIdx);
-                        if (surfaceFlags & SURFACE_FLAG_FLIP_VERT)     n += snprintf(szLabel+n, sizeof(szLabel)-n, " FV");
-                        if (surfaceFlags & SURFACE_FLAG_FLIP_HORIZ)    n += snprintf(szLabel+n, sizeof(szLabel)-n, " FH");
-                        if (surfaceFlags & SURFACE_FLAG_BACK)          n += snprintf(szLabel+n, sizeof(szLabel)-n, " BK");
-                        if (surfaceFlags & SURFACE_FLAG_FLIP_BACKFACE) n += snprintf(szLabel+n, sizeof(szLabel)-n, " BF");
-                        if (surfaceFlags & SURFACE_FLAG_PARTIAL_TRANS) n += snprintf(szLabel+n, sizeof(szLabel)-n, " PT");
-                        (void)n;
-                        debug_overlay_surface_label_push(nx, ny, szLabel);
-                    }
-                }
-            }
-
-            if (s_clickWasPending) {
-                /* Project each vertex individually and test the quad's two
-                 * triangles (0,1,2) and (0,2,3) independently, rather than
-                 * rejecting the whole quad if any one of the 4 vertices dips
-                 * behind the near plane. A large quad viewed at an oblique
-                 * angle (common during free-look testing) can easily have one
-                 * corner behind the camera while the rest -- and the point
-                 * actually being clicked -- are comfortably in front; the old
-                 * all-or-nothing reject silently excluded the whole quad from
-                 * ever being pickable in that case, even though its debug
-                 * label (which only projects the quad's center) kept showing. */
-                float pnx[4], pny[4], pvZ[4];
-                bool front[4];
-                for (int vi = 0; vi < 4; vi++) {
-                    float ddxi = verts[vi].x - r->camera.viewX;
-                    float ddyi = verts[vi].y - r->camera.viewY;
-                    float ddzi = verts[vi].z - r->camera.viewZ;
-                    float vZi  = ddxi*M[0][2] + ddyi*M[1][2] + ddzi*M[2][2];
-                    pvZ[vi]   = vZi;
-                    front[vi] = (vZi >= 0.5f);
-                    if (front[vi]) {
-                        float vXi  = ddxi*M[0][0] + ddyi*M[1][0] + ddzi*M[2][0];
-                        float vYi  = ddxi*M[0][1] + ddyi*M[1][1] + ddzi*M[2][1];
-                        /* Clamp to a minimum of 80 before the divide (mirrors the
-                         * same fix applied to s_bcross elsewhere in this file) --
-                         * a vertex close to the camera but not technically behind
-                         * it can still blow up 1/vZi, distorting just that one
-                         * corner's screen position (visible as a collapsed edge in
-                         * the pick outline for a wall near the camera). */
-                        float vZic = (vZi < 80.0f) ? 80.0f : vZi;
-                        float izi  = 1.0f / vZic;
-                        pnx[vi] = (1.0f + fovX * vXi * izi) * 0.5f;
-                        pny[vi] = (1.0f - fovY * vYi * izi) * 0.5f - shiftY * 0.5f;
-                    }
-                }
-                bool tri1Ok = front[0] && front[1] && front[2];
-                bool tri2Ok = front[0] && front[2] && front[3];
-                if (tri1Ok || tri2Ok) {
-                    float qx = g_clickQueryNX, qy = g_clickQueryNY;
-                    bool hit =
-                        (tri1Ok && s_pt_in_tri(qx, qy, pnx[0], pny[0], pnx[1], pny[1], pnx[2], pny[2])) ||
-                        (tri2Ok && s_pt_in_tri(qx, qy, pnx[0], pny[0], pnx[2], pny[2], pnx[3], pny[3]));
-                    float vZsum = 0.0f;
-                    int   vZn   = 0;
-                    for (int vi = 0; vi < 4; vi++) {
-                        if (front[vi]) { vZsum += pvZ[vi]; vZn++; }
-                    }
-                    float vZavg = (vZn > 0) ? (vZsum / (float)vZn) : 0.0f;
-                    if (hit && (!s_clickHit.active || vZavg < s_clickHit.vZ)) {
-                        s_clickHit.active      = true;
-                        s_clickHit.surfIdx     = surfIdx;
-                        s_clickHit.surfaceFlags = surfaceFlags;
-                        SDL_snprintf(s_clickHit.path, sizeof(s_clickHit.path), "%s", pPath);
-                        s_clickHit.vZ          = vZavg;
-                        s_clickHit.v0x = verts[0].x; s_clickHit.v0y = verts[0].y; s_clickHit.v0z = verts[0].z;
-                        s_clickHit.v1x = verts[1].x; s_clickHit.v1y = verts[1].y; s_clickHit.v1z = verts[1].z;
-                        s_clickHit.v2x = verts[2].x; s_clickHit.v2y = verts[2].y; s_clickHit.v2z = verts[2].z;
-                        s_clickHit.v3x = verts[3].x; s_clickHit.v3y = verts[3].y; s_clickHit.v3z = verts[3].z;
-                        for (int vi = 0; vi < 4; vi++) {
-                            s_clickHit.onx[vi]    = pnx[vi];
-                            s_clickHit.ony[vi]    = pny[vi];
-                            s_clickHit.ovalid[vi] = front[vi];
-                        }
-                        s_clickHit.uvValid = s_lastUV.valid;
-                        if (s_lastUV.valid) {
-                            SDL_strlcpy(s_clickHit.uvType, s_lastUV.type, sizeof(s_clickHit.uvType));
-                            s_clickHit.uvTexId  = s_lastUV.texId;
-                            s_clickHit.flipV    = s_lastUV.flipV;
-                            s_clickHit.efV      = s_lastUV.efV;
-                            s_clickHit.efH      = s_lastUV.efH;
-                            s_clickHit.p03L     = s_lastUV.p03L;
-                            s_clickHit.row01Bot = s_lastUV.row01Bot;
-                            s_clickHit.cu0      = s_lastUV.cu0;
-                            s_clickHit.cv0      = s_lastUV.cv0;
-                            s_clickHit.cv2      = s_lastUV.cv2;
-                            s_clickHit.bcross   = s_lastUV.bcross;
-                            s_clickHit.isFloorLike = s_lastUV.isFloorLike;
-                            s_clickHit.wzRowBot = s_lastUV.wzRowBot;
-                            s_clickHit.wzSpans  = s_lastUV.wzSpans;
-                            s_clickHit.useRowDetect = s_lastUV.useRowDetect;
-                            s_clickHit.backwardsVal = s_lastUV.backwardsVal;
-                            s_clickHit.adjSum01 = s_lastUV.adjSum01;
-                            s_clickHit.adjSum23 = s_lastUV.adjSum23;
-                            s_clickHit.spansCC  = s_lastUV.spansCC;
-                            s_clickHit.camX = s_lastUV.camX;
-                            s_clickHit.camY = s_lastUV.camY;
-                            s_clickHit.camZ = s_lastUV.camZ;
-                            s_clickHit.backTexApplied = s_lastUV.backTexApplied;
-                            s_clickHit.backDot = s_lastUV.backDot;
-                            s_clickHit.backOrigIdx = s_lastUV.backOrigIdx;
-                            s_clickHit.backNewIdx = s_lastUV.backNewIdx;
-                            s_clickHit.uWindingFlip = s_lastUV.uWindingFlip;
-                            s_clickHit.uWindingArea = s_lastUV.uWindingArea;
-                            s_clickHit.vSwap = s_lastUV.vSwap;
-                            s_clickHit.vNrmY = s_lastUV.vNrmY;
-                            s_clickHit.splitAValid  = s_lastUV.splitAValid;
-                            s_clickHit.splitArea012 = s_lastUV.splitArea012;
-                            s_clickHit.splitArea023 = s_lastUV.splitArea023;
-                            s_clickHit.cv1 = s_lastUV.cv1;
-                            s_clickHit.cv3 = s_lastUV.cv3;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    scene_gpu_debug_quad(r, verts, surfaceFlags, surfIdx, slot, isFlatColor, isWall,
+                         isCloud, isBuilding, isSign, diag);
 
     if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) {
         r->capacityDrops.worldQuadsVertexLimit++;
@@ -4840,12 +4281,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
     int base = r->vertexCount;
     static const int orderA[6] = {0,1,2, 0,2,3};
     static const int orderB[6] = {1,2,3, 1,3,0};
-    /* Diagonal decision computed earlier (isFloorLike-gated CONCAVE block above)
-     * so it lands in the same PICK-UV snapshot as the rest of this quad's
-     * diagnostics -- s_lastUV.splitAValid defaults to true (reset at top of
-     * function) for every quad that doesn't go through that gated computation,
-     * so this is a no-op for anything other than isFloorLike CONCAVE quads. */
-    const int *order = s_lastUV.splitAValid ? orderA : orderB;
+    /* Diagonal decision from compute_uv_pair_x (its floor-like CONCAVE block);
+     * splitAValid stays true for every other quad, so this only changes the
+     * triangles of floor-like CONCAVE pair quads. */
+    const int *order = splitAValid ? orderA : orderB;
     for (int i = 0; i < 6; i++) {
         int k = order[i];
         r->vertices[base+i] = (SceneGPUVertex){

@@ -497,4 +497,80 @@ bool scene_gpu_pipelines_build(SceneRendererGPU *r, unsigned sets,
 /* Releases every pipeline member and sets it to NULL. */
 void scene_gpu_pipelines_release_all(SceneRendererGPU *r);
 
+/* --------------------------------------------------------------------------
+ * Projection (scene_render_gpu.c)
+ * -------------------------------------------------------------------------- */
+
+/* SW screen scale (proj.screenScale / 64) scaled to the viewport height when a
+ * projection reference height is set. Every projection path uses it. */
+float effective_screen_scale(const SceneRendererGPU *r, int viewportHeight);
+
+/* --------------------------------------------------------------------------
+ * Debug tools (scene_render_gpu_debug.c)
+ * -------------------------------------------------------------------------- */
+
+/* UV diagnostics of one world quad for the PICK-UV log line of the surface
+ * pick. scene_render_gpu_quad_world_legacy gets a cleared one from
+ * scene_gpu_debug_uv_diag_begin when a pick is pending (NULL otherwise) and
+ * passes it to the UV code, which writes it only when it is not NULL. A field
+ * that the quad's UV case does not write keeps its cleared value. Nothing that
+ * decides what is drawn reads it. */
+typedef struct { bool valid; char type[16]; int texId; bool flipV, efV, efH, p03L, row01Bot;
+                float cu0, cv0, cv2, bcross; bool isFloorLike;
+                bool wzRowBot, wzSpans; bool useRowDetect;
+                int backwardsVal; float adjSum01, adjSum23; bool spansCC;
+                float camX, camY, camZ;
+                bool backTexApplied; float backDot; int backOrigIdx, backNewIdx;
+                bool uWindingFlip; float uWindingArea;
+                bool vSwap; float vNrmY;
+                bool splitAValid; float splitArea012, splitArea023;
+                float cv1, cv3; } SceneGPUUVDiag;
+
+/* Start of a frame: clears the surface labels and the pick result and takes
+ * over a pending right-click pick (g_pendingClickQuery) for this frame. */
+void scene_gpu_debug_begin_frame(void);
+
+/* Start of a world quad: when a pick is pending this frame, clears *diag (the
+ * back-texture indices to -1, splitAValid to true, everything else to zero)
+ * and returns it; otherwise returns NULL. */
+SceneGPUUVDiag *scene_gpu_debug_uv_diag_begin(SceneGPUUVDiag *diag);
+
+/* Surface/UV log of one UV case: records the values in diag (when not NULL),
+ * logs them when the surface log is on (g_bSurfaceLog, g_iSurfaceLogId) and
+ * collects them for texture_uv_map_dump. */
+void scene_gpu_debug_surface_uv_log(SceneGPUUVDiag *diag,
+                                    const char *type, int texId, int surfIdx, int surfaceFlags,
+                                    bool flipV, bool efV, bool efH,
+                                    bool pair03Left, bool row01Bot,
+                                    float cu0, float cv0, float cv2, float bcross,
+                                    float v0x, float v0y, float v0z,
+                                    float v2x, float v2y, float v2z,
+                                    float sY0, float sY1, float sY2, float sY3);
+
+/* After a world quad's UVs are set: pushes its surface label when labels are
+ * shown and tests it against a pending pick. Does nothing otherwise. */
+void scene_gpu_debug_quad(SceneRendererGPU *r, const SceneRenderVertex verts[4],
+                          int surfaceFlags, int surfIdx, const SceneGPUTextureSlot *slot,
+                          bool isFlatColor, bool isWall, bool isCloud, bool isBuilding,
+                          bool isSign, const SceneGPUUVDiag *diag);
+
+/* End of a frame with a pending pick: logs the picked surface (PICK, PICK-UV),
+ * exports its texture when "Pick Textures as PNG" is on, sets the pick
+ * outline and clears g_pendingClickQuery. Does nothing otherwise. */
+void scene_gpu_debug_pick_report(SceneRendererGPU *r);
+
+/* Logs a wall quad whose tile has no pair texture, once per tile index
+ * modulo 32 for the run of the program. */
+void scene_gpu_debug_log_pair_miss(const SceneGPUTextureSlot *slot, int surfaceFlags,
+                                   int surfIdx, const SceneRenderVertex verts[4]);
+
+/* With the Render Stats log on, adds this frame's capacity drops to the
+ * window that the next RENDER DROPS line reports. */
+void scene_gpu_debug_stats_add_capacity_drops(SceneRendererGPU *r);
+
+/* End of a frame: updates the draw command and vertex peaks and, with the
+ * Render Stats log on, logs the RENDER STATS, RENDER CPU TIME and RENDER
+ * DROPS lines every 60th call. */
+void scene_gpu_debug_render_stats(SceneRendererGPU *r);
+
 #endif /* SCENE_RENDER_GPU_INTERNAL_H */
