@@ -28,7 +28,9 @@ void game_render_hw_draw_car_name_tag(int carIdx, const GameRenderCarPose *pose,
 
 /* Draw one car's smoke, fire and explosion particles (CarSpray) in GPU mode.
  * SW draws them inside DisplayCarWithPose (car.c), which does not run in GPU
- * mode. r may be NULL. */
+ * mode. Call right after game_render_hw_draw_car for the same car and view:
+ * each particle's depth is clamped to the view-depth span of the body that
+ * call drew. r may be NULL (no clamp then). */
 void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
                                    const GameRenderCarPose *pose);
 

@@ -66,9 +66,20 @@ typedef struct {
     int             designIdx;
 } GRHWCarMesh;
 
+/* View-depth span of one car's drawn body in the view being queued. Recorded
+ * by game_render_hw_draw_car, used once by game_render_hw_draw_car_smoke for
+ * the same car right after it (game_render_draw_car calls them in that order
+ * for each car and view). */
+typedef struct {
+    bool  valid;
+    float minZ, maxZ;     /* view depth of the nearest and farthest hitbox corner */
+    float pullFraction;   /* the body's sink pull (apply_sink_pull), 0 when none */
+} GRHWSmokeSpan;
+
 struct GameRendererHardware {
     SDL_GPUDevice *device;
     GRHWCarMesh    meshes[GAME_RENDER_HW_NUM_CARS];
+    GRHWSmokeSpan  smokeSpan[GAME_RENDER_HW_NUM_CARS];
 };
 
 /* Smoothed scrX/scrY for each car's name tag (EMA filter, -1 = uninitialised).
@@ -1184,6 +1195,29 @@ static float shadow_pull_fraction(const float vp[16], const float centreWorld[3]
     return pullFraction < GRHW_SINK_MAX_FRACTION ? pullFraction : GRHW_SINK_MAX_FRACTION;
 }
 
+/* Records the view-depth span of the drawn body for this car's smoke: the
+ * 8 hitbox corners (which contain every vertex of the car) through Mworld,
+ * the body's car-to-world matrix as drawn, and the pull applied to the body. */
+static void record_smoke_span(GRHWSmokeSpan *span, int designIdx, const float Mworld[16],
+                              const float vp[16], float pullFraction)
+{
+    const tVec3 *hb = CarBox.hitboxAy[designIdx];
+    float minZ = 0.0f, maxZ = 0.0f;
+    for (int k = 0; k < 8; k++) {
+        float w[3];
+        for (int row = 0; row < 3; row++)
+            w[row] = Mworld[0 + row] * hb[k].fX + Mworld[4 + row] * hb[k].fY
+                   + Mworld[8 + row] * hb[k].fZ + Mworld[12 + row];
+        float depth = view_depth(vp, w);
+        if (k == 0 || depth < minZ) minZ = depth;
+        if (k == 0 || depth > maxZ) maxZ = depth;
+    }
+    span->minZ = minZ;
+    span->maxZ = maxZ;
+    span->pullFraction = pullFraction;
+    span->valid = true;
+}
+
 /* ==========================================================================
  * Lifecycle
  * ========================================================================== */
@@ -1226,6 +1260,9 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
 {
     if (!r || !scene || !pose) return;
     if (carIdx < 0 || carIdx >= GAME_RENDER_HW_NUM_CARS) return;
+    /* Set again below once the body is queued; a car that is not drawn
+     * leaves its smoke without a span. */
+    r->smokeSpan[carIdx].valid = false;
 
     GRHWCarMesh *mesh = &r->meshes[carIdx];
     bool wantAdvanced = (textures_off & TEX_OFF_ADVANCED_CARS) != 0;
@@ -1293,10 +1330,12 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         /* Body: pulled toward this view's eye by as much as it dips under the
          * drawn road (0 when it does not), so it is drawn whole as in SW. vp is
          * the camera of the view being queued (main, mirror, 2P or cinema). */
-        apply_sink_pull(mvp, car_sink_pull(&ground, designIdx, M, vp));
+        float bodyPull = car_sink_pull(&ground, designIdx, M, vp);
+        apply_sink_pull(mvp, bodyPull);
         scene_render_gpu_queue_car_draw(scene,
             vertBuf, mesh->indexBuf, mesh->atlas,
             0, mesh->bodyIndexCount, mvp);
+        record_smoke_span(&r->smokeSpan[carIdx], designIdx, Mcar_chunk, vp, bodyPull);
 
         /* Shadow: one piece, or two when the footprint crosses a chunk joint,
          * each vertex on the drawn ground beneath it. 16 cars need at most 32
@@ -1332,6 +1371,7 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         scene_render_gpu_queue_car_draw(scene,
             vertBuf, mesh->indexBuf, mesh->atlas,
             0, mesh->bodyIndexCount, mvp);
+        record_smoke_span(&r->smokeSpan[carIdx], designIdx, M, vp, 0.0f);
 
         /* Shadow: replicate car.c:1339-1431's full branch choice for this
          * car's own airborne shadow (3 cases, matching SW exactly):
@@ -1759,14 +1799,61 @@ static void queue_smoke_quad(SceneRendererGPU *gpu, int surf,
     scene_render_gpu_screen_quad_flat(gpu, ndcX, ndcY, cr, cg, cb, ca);
 }
 
+/* View depth at which a particle is depth-tested. SW draws a car and its
+ * particles as one object in the track's painter order, so world geometry
+ * covers a particle exactly when it covers the car; the particle's own depth
+ * only orders it against the car's own polygons (car.c DisplayCarWithPose,
+ * CarZOrder). Clamping the depth to the drawn body's view-depth span comes
+ * close to that rule against walls (SW decides per wall piece, the depth test
+ * per pixel, so wall pixels inside the span still compare with the particle's
+ * own depth) and keeps the order against the body. Explosions
+ * (type 2) are tested at the body's nearest corner: SW sorts them in front of
+ * every polygon of their car (CarZOrder key minus 32768). The body's sink pull
+ * scales the result like it scales the body. Without a span (body not drawn)
+ * the particle's own depth is used. */
+static float smoke_test_depth(const GRHWSmokeSpan *span, float camZ, bool explosion)
+{
+    if (!span->valid) return camZ;
+    float nearZ = span->minZ > SCENE_GPU_NEAR ? span->minZ : SCENE_GPU_NEAR;
+    float farZ  = span->maxZ > nearZ ? span->maxZ : nearZ;
+    float z = camZ;
+    if (explosion || z < nearZ) z = nearZ;
+    else if (z > farZ)          z = farZ;
+    return z * (1.0f - span->pullFraction);
+}
+
+/* GPU depth for a view depth, matching the perspective formula in build_mvp.
+ * Tiny forward bias covers CPU vs GPU float rounding (a few ULPs).
+ * Keep it minimal so crash-smoke at wall depth doesn't bleed through.
+ * MAYTE's nitro flame sits low and close to the car body -- the tiny bias
+ * above isn't quite enough to keep it from being clipped by the car's own
+ * mesh on the GPU path (SW's own depth-sort doesn't have this issue). */
+static float smoke_ndc_depth(float z, bool mayte)
+{
+    float ndcZ = (z - SCENE_GPU_NEAR) * (SCENE_GPU_FAR / (SCENE_GPU_FAR - SCENE_GPU_NEAR)) / z;
+    ndcZ -= 0.000002f;
+    if (mayte)
+        ndcZ -= MAYTE_FLAME_DEPTH_BIAS;
+    if (ndcZ < 0.0f) ndcZ = 0.0f;
+    return ndcZ;
+}
+
 /* Draw smoke/spray particles for a car using proper 3D perspective projection.
  * In the SW path this is handled inside DisplayCarWithPose (car.c ~1762).
  * In GPU mode DisplayCarWithPose does not run, so we call this separately. */
 void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
                                    const GameRenderCarPose *pose)
 {
-    (void)r;
     tCar *pCar = &Car[carIdx];
+    bool mayte = pCar->byCarDesignIdx == CAR_DESIGN_MAYTE;
+
+    /* The span game_render_hw_draw_car just recorded for this car's body in
+     * this view; used once. */
+    GRHWSmokeSpan span = { 0 };
+    if (r && carIdx >= 0 && carIdx < GAME_RENDER_HW_NUM_CARS) {
+        span = r->smokeSpan[carIdx];
+        r->smokeSpan[carIdx].valid = false;
+    }
 
     int iMotionX = 0, iMotionY = 0, iMotionZ = 0;
     if (pCar->nCurrChunk != -1 && !paused) {
@@ -1839,17 +1926,7 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
         int sx = hw_d2i((double)VIEWDIST * vx * invZ + xbase) * scr_size >> 6;
         int sy = (scr_size * (199 - hw_d2i((double)VIEWDIST * vy * invZ + ybase))) >> 6;
 
-        /* GPU depth for this particle, matching the perspective formula in build_mvp.
-         * Tiny forward bias covers CPU vs GPU float rounding (a few ULPs).
-         * Keep it minimal so crash-smoke at wall depth doesn't bleed through. */
-        float gndcZ = (camZ - SCENE_GPU_NEAR) * (SCENE_GPU_FAR / (SCENE_GPU_FAR - SCENE_GPU_NEAR)) / camZ;
-        gndcZ -= 0.000002f;
-        /* MAYTE's nitro flame sits low and close to the car body -- the tiny bias
-         * above isn't quite enough to keep it from being clipped by the car's own
-         * mesh on the GPU path (SW's own depth-sort doesn't have this issue). */
-        if (pCar->byCarDesignIdx == CAR_DESIGN_MAYTE)
-          gndcZ -= MAYTE_FLAME_DEPTH_BIAS;
-        if (gndcZ < 0.0f) gndcZ = 0.0f;
+        float gndcZ = smoke_ndc_depth(smoke_test_depth(&span, camZ, (uint8)p->iType == 2), mayte);
 
         float ndcX[4], ndcY[4];
         if ((uint8)p->iType == 1) {
@@ -1902,12 +1979,7 @@ void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
              * Supply per-vertex depth so the GPU interpolates Z across the quad
              * instead of using the head's flat depth for the whole trail. */
             if (camZ2 > SCENE_GPU_NEAR) {
-                float tailNdcZ = (camZ2 - SCENE_GPU_NEAR) *
-                                 (SCENE_GPU_FAR / (SCENE_GPU_FAR - SCENE_GPU_NEAR)) / camZ2;
-                tailNdcZ -= 0.000002f;
-                if (pCar->byCarDesignIdx == CAR_DESIGN_MAYTE)
-                  tailNdcZ -= MAYTE_FLAME_DEPTH_BIAS;
-                if (tailNdcZ < 0.0f) tailNdcZ = 0.0f;
+                float tailNdcZ = smoke_ndc_depth(smoke_test_depth(&span, camZ2, false), mayte);
                 const float ndcZv[4] = {tailNdcZ, tailNdcZ, gndcZ, gndcZ};
                 scene_render_gpu_set_particle_ndcz_pervertex(gpu, ndcZv);
             }
