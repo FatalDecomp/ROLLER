@@ -2,37 +2,22 @@
 
 from pathlib import Path
 import re
+import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-
-
-def function_body(source: str, signature: str) -> str:
-    start = source.index(signature)
-    open_brace = source.index("{", start)
-    depth = 0
-    for position in range(open_brace, len(source)):
-        if source[position] == "{":
-            depth += 1
-        elif source[position] == "}":
-            depth -= 1
-            if depth == 0:
-                return source[open_brace : position + 1]
-    raise AssertionError(f"unterminated body for {signature}")
+import gpu_renderer_sources  # noqa: E402
 
 
 class GpuDrawOrderStableTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.renderer = (
-            REPOSITORY_ROOT / "PROJECTS" / "ROLLER" / "scene_render_gpu.c"
-        ).read_text(encoding="utf-8")
-        cls.compare = function_body(
-            cls.renderer, "static int compare_draw_order("
-        )
-        cls.queue = function_body(
-            cls.renderer, "void scene_render_gpu_quad_world_legacy("
+        sources = gpu_renderer_sources.load()
+        cls.renderer = sources.text
+        cls.compare = sources.function_body("static int compare_draw_order(")
+        cls.queue = sources.function_body(
+            "void scene_render_gpu_quad_world_legacy("
         )
 
     def test_sort_key_is_not_a_pointer(self) -> None:

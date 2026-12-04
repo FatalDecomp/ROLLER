@@ -213,6 +213,13 @@ pub fn build(b: *std.Build) void {
                 "PROJECTS/ROLLER/crt_filter.c",
                 "PROJECTS/ROLLER/game_render_hardware.c",
                 "PROJECTS/ROLLER/scene_render_gpu.c",
+                "PROJECTS/ROLLER/scene_render_gpu_pipelines.c",
+                "PROJECTS/ROLLER/scene_render_gpu_debug.c",
+                "PROJECTS/ROLLER/scene_render_gpu_textures.c",
+                "PROJECTS/ROLLER/scene_render_gpu_uv.c",
+                "PROJECTS/ROLLER/scene_render_gpu_quads.c",
+                "PROJECTS/ROLLER/scene_render_gpu_particles.c",
+                "PROJECTS/ROLLER/scene_render_gpu_passes.c",
             },
         });
         exe_mod.addCSourceFiles(.{

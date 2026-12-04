@@ -1,11 +1,15 @@
 from pathlib import Path
 import re
+import sys
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gpu_renderer_sources  # noqa: E402
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 HARDWARE = "PROJECTS/ROLLER/game_render_hardware.c"
-SCENE = "PROJECTS/ROLLER/scene_render_gpu.c"
 
 
 def read(relative_path: str) -> str:
@@ -30,11 +34,11 @@ class GpuCarSinkTests(unittest.TestCase):
     """
 
     def test_car_pipelines_keep_their_depth_tests(self) -> None:
-        text = read(SCENE)
-        car = function_body(text, "static SDL_GPUGraphicsPipeline *make_car_pipeline(")
+        sources = gpu_renderer_sources.load()
+        car = sources.function_body("static SDL_GPUGraphicsPipeline *make_car_pipeline(")
         self.assertIn(".compare_op         = SDL_GPU_COMPAREOP_LESS\n", car)
         self.assertIn(".enable_depth_write = true", car)
-        shadow = function_body(text, "static SDL_GPUGraphicsPipeline *make_car_shadow_pipeline(")
+        shadow = sources.function_body("static SDL_GPUGraphicsPipeline *make_car_shadow_pipeline(")
         self.assertIn("SDL_GPU_COMPAREOP_LESS_OR_EQUAL", shadow)
 
     def test_pull_changes_clip_z_only(self) -> None:

@@ -1,21 +1,15 @@
 from pathlib import Path
+import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "PROJECTS/ROLLER/scene_render_gpu.c"
-
-
-def read(relative_path: str) -> str:
-    return (REPOSITORY_ROOT / relative_path).read_text(encoding="utf-8", errors="replace")
+import gpu_renderer_sources  # noqa: E402
 
 
-def function_body(text: str, signature: str) -> str:
-    """The body of a top-level function: up to the first closing brace in column 0."""
-    start = text.index(signature)
-    opening = text.index("{", start)
-    closing = text.index("\n}", opening)
-    return text[opening + 1:closing]
+def function_body(signature: str) -> str:
+    """The body of a GPU renderer function, from whichever renderer file holds it."""
+    return gpu_renderer_sources.load().function_body(signature)
 
 
 class GpuParticleDepthTests(unittest.TestCase):
@@ -26,12 +20,12 @@ class GpuParticleDepthTests(unittest.TestCase):
     """
 
     def test_consume_resets_both_depth_fields(self) -> None:
-        body = function_body(read(SOURCE), "static void consume_particle_depth(")
+        body = function_body("static void consume_particle_depth(")
         self.assertIn("r->particleNdcZ     = 0.0f;", body)
         self.assertIn("r->useParticleNdcZv = false;", body)
 
     def test_flat_quad_consumes_the_depth_on_every_exit(self) -> None:
-        body = function_body(read(SOURCE), "void scene_render_gpu_screen_quad_flat(")
+        body = function_body("void scene_render_gpu_screen_quad_flat(")
         # The only early return is for a missing renderer; a full buffer
         # drops the quad but still falls through to the reset at the end.
         self.assertEqual(body.count("return"), 1)
@@ -39,7 +33,7 @@ class GpuParticleDepthTests(unittest.TestCase):
         self.assertTrue(body.rstrip().endswith("consume_particle_depth(r);"))
 
     def test_textured_quad_consumes_the_depth_on_success_only(self) -> None:
-        body = function_body(read(SOURCE), "bool scene_render_gpu_screen_quad_textured(")
+        body = function_body("bool scene_render_gpu_screen_quad_textured(")
         # A false return keeps the depth for game_render_quad_screen's flat fallback.
         self.assertEqual(body.count("consume_particle_depth(r);"), 1)
         consume = body.index("consume_particle_depth(r);")
@@ -49,7 +43,7 @@ class GpuParticleDepthTests(unittest.TestCase):
         self.assertNotIn("return false;", body[consume:])
 
     def test_flat_depth_setter_replaces_a_pending_per_vertex_depth(self) -> None:
-        body = function_body(read(SOURCE), "void scene_render_gpu_set_particle_ndcz(")
+        body = function_body("void scene_render_gpu_set_particle_ndcz(")
         self.assertIn("r->particleNdcZ     = ndcZ;", body)
         self.assertIn("r->useParticleNdcZv = false;", body)
 

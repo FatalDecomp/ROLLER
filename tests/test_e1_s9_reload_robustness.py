@@ -15,8 +15,13 @@ under a sanitizer.
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gpu_renderer_sources  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -175,40 +180,43 @@ class LeakDetectionTests(unittest.TestCase):
 class ResourceAccountingTests(unittest.TestCase):
     def test_the_counts_come_from_bounded_tables(self) -> None:
         software = read(ROLLER / "scene_render_software.c")
-        gpu = read(ROLLER / "scene_render_gpu.c")
+        # The GPU renderer may span several files; the helper finds the
+        # function in whichever holds it.
+        gpu = gpu_renderer_sources.load()
 
         sw_body = function_body(
             software, "int scene_render_sw_texture_slots_in_use("
         )
         self.assertIn("SCENE_RENDER_MAX_TEXTURE_SLOTS", sw_body)
 
-        slots_body = function_body(
-            gpu, "int scene_render_gpu_texture_slots_in_use("
-        )
+        slots_body = gpu.function_body("int scene_render_gpu_texture_slots_in_use(")
         self.assertIn("SCENE_GPU_MAX_TEXTURE_SLOTS", slots_body)
 
         # The object count is what proves a released slot released its
         # SDL_GPUTexture objects too, rather than just forgetting them.
-        resident_body = function_body(gpu, "int scene_render_gpu_textures_resident(")
+        resident_body = gpu.function_body("int scene_render_gpu_textures_resident(")
         self.assertIn("tileTextures", resident_body)
         self.assertIn("pairTextures", resident_body)
 
     def test_the_accounting_is_read_only(self) -> None:
-        for path, signature in (
+        gpu = gpu_renderer_sources.load()
+        for signature, body in (
             (
-                ROLLER / "scene_render_software.c",
                 "int scene_render_sw_texture_slots_in_use(",
+                function_body(
+                    read(ROLLER / "scene_render_software.c"),
+                    "int scene_render_sw_texture_slots_in_use(",
+                ),
             ),
             (
-                ROLLER / "scene_render_gpu.c",
                 "int scene_render_gpu_texture_slots_in_use(",
+                gpu.function_body("int scene_render_gpu_texture_slots_in_use("),
             ),
             (
-                ROLLER / "scene_render_gpu.c",
                 "int scene_render_gpu_textures_resident(",
+                gpu.function_body("int scene_render_gpu_textures_resident("),
             ),
         ):
-            body = function_body(read(path), signature)
             for mutation in ("free(", "SDL_Release", "memset(", "in_use ="):
                 self.assertNotIn(mutation, body, f"{signature} mutates state")
 
