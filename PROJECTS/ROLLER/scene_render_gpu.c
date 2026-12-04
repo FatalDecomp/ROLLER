@@ -179,6 +179,19 @@ typedef struct {
     float           mvp[16];
 } SceneGPUCarDrawCmd;
 
+/* Queue requests rejected because a fixed capacity was full. Each field
+ * counts rejected calls (one world quad, car draw or screen quad each), not
+ * vertices. Incremented only on the rejecting branch. */
+typedef struct {
+    int worldQuadsVertexLimit;       /* SCENE_GPU_MAX_VERTICES */
+    int worldQuadsDrawCmdLimit;      /* SCENE_GPU_MAX_DRAW_CMDS */
+    int carDraws;                    /* SCENE_GPU_MAX_CAR_DRAWS (carDraws[]) */
+    int carShadowDraws;              /* SCENE_GPU_MAX_CAR_DRAWS (carShadowDraws[]) */
+    int flatParticleQuads;           /* SCENE_GPU_MAX_PARTICLE_VERTS (particleVerts) */
+    int texParticleQuadsVertexLimit; /* SCENE_GPU_MAX_PARTICLE_VERTS (texParticleVerts) */
+    int texParticleQuadsRangeLimit;  /* SCENE_GPU_MAX_TEX_RANGES */
+} SceneGPUCapacityDrops;
+
 /* --------------------------------------------------------------------------
  * Main renderer struct
  * -------------------------------------------------------------------------- */
@@ -249,6 +262,17 @@ struct SceneRendererGPU {
      * merging vertex-contiguous same-texture commands in draw_cmd_kind. */
     int              gpuDrawCallsThisFrame;
     int              gpuBindsThisFrame;
+    /* Capacity drops in the current frame, reset by begin_frame. Secondary
+     * views queue into the same arrays between begin_frame and end_frame,
+     * so their drops count in this frame too. */
+    SceneGPUCapacityDrops capacityDrops;
+    /* True after a frame with drops was logged; cleared by a frame without
+     * drops, so the log line is printed once per run of dropping frames. */
+    bool             capacityDropLogged;
+    /* Render Stats log only: drops summed over the frames since the last
+     * RENDER DROPS line, and how many of those frames had drops. */
+    SceneGPUCapacityDrops capacityDropsStatsWindow;
+    int              capacityDropFramesStatsWindow;
 
     /* CPU frame-time breakdown (SDL_GetTicksNS deltas, nanoseconds), reset/
      * filled once per frame. queueNs covers everything between begin_frame
@@ -2198,6 +2222,8 @@ void scene_render_gpu_screen_quad_flat(SceneRendererGPU *r,
             v[i] = (SceneGPUParticleVertex){ndcX[k], ndcY[k], z, cr, cg, cb, ca};
         }
         r->particleVertCount += 6;
+    } else if (r->particleVerts) {
+        r->capacityDrops.flatParticleQuads++;
     }
     /* Queued or dropped (buffer full), the quad has used its depth. */
     consume_particle_depth(r);
@@ -2248,7 +2274,10 @@ bool scene_render_gpu_screen_quad_textured(SceneRendererGPU *r,
                                            float cr, float cg, float cb, float ca)
 {
     if (!r || !r->texParticleVerts || !tex) return false;
-    if (r->texParticleVertCount + 6 > SCENE_GPU_MAX_PARTICLE_VERTS) return false;
+    if (r->texParticleVertCount + 6 > SCENE_GPU_MAX_PARTICLE_VERTS) {
+        r->capacityDrops.texParticleQuadsVertexLimit++;
+        return false;
+    }
 
     /* Extend the last range if it uses the same texture; otherwise open a new one.
      * Only checking the last range (not searching) guarantees each range's vertices
@@ -2258,7 +2287,10 @@ bool scene_render_gpu_screen_quad_textured(SceneRendererGPU *r,
         r->texParticleRanges[r->texParticleRangeCount - 1].tex == tex) {
         ri = r->texParticleRangeCount - 1;
     } else {
-        if (r->texParticleRangeCount >= SCENE_GPU_MAX_TEX_RANGES) return false;
+        if (r->texParticleRangeCount >= SCENE_GPU_MAX_TEX_RANGES) {
+            r->capacityDrops.texParticleQuadsRangeLimit++;
+            return false;
+        }
         ri = r->texParticleRangeCount++;
         r->texParticleRanges[ri].tex   = tex;
         r->texParticleRanges[ri].start = r->texParticleVertCount;
@@ -3026,6 +3058,64 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     return r->secondaryColorTex[slot];
 }
 
+static void append_capacity_drop(char *pszBuf, size_t uSize, const char *pszWhat,
+                                 int iCount, int iLimit, const char *pszUnit)
+{
+    if (iCount <= 0) return;
+    size_t uLen = SDL_strlen(pszBuf);
+    if (uLen + 1 >= uSize) return;
+    SDL_snprintf(pszBuf + uLen, uSize - uLen, " %s=%d (limit %d %s)",
+                 pszWhat, iCount, iLimit, pszUnit);
+}
+
+/* Called once per frame at the start of end_frame, after every view of the
+ * frame was queued. Logs one line for the first frame of a run of frames
+ * that dropped queued draws at a capacity limit, whether or not the Render
+ * Stats log is on; a frame without drops ends the run. With the Render Stats
+ * log on, the drops are also summed for its RENDER DROPS line. */
+static void note_capacity_drops(SceneRendererGPU *r)
+{
+    const SceneGPUCapacityDrops *d = &r->capacityDrops;
+    bool bAny = d->worldQuadsVertexLimit || d->worldQuadsDrawCmdLimit
+             || d->carDraws || d->carShadowDraws || d->flatParticleQuads
+             || d->texParticleQuadsVertexLimit || d->texParticleQuadsRangeLimit;
+    if (!bAny) {
+        r->capacityDropLogged = false;
+        return;
+    }
+    if (g_bRenderStatsLog) {
+        SceneGPUCapacityDrops *w = &r->capacityDropsStatsWindow;
+        w->worldQuadsVertexLimit       += d->worldQuadsVertexLimit;
+        w->worldQuadsDrawCmdLimit      += d->worldQuadsDrawCmdLimit;
+        w->carDraws                    += d->carDraws;
+        w->carShadowDraws              += d->carShadowDraws;
+        w->flatParticleQuads           += d->flatParticleQuads;
+        w->texParticleQuadsVertexLimit += d->texParticleQuadsVertexLimit;
+        w->texParticleQuadsRangeLimit  += d->texParticleQuadsRangeLimit;
+        r->capacityDropFramesStatsWindow++;
+    }
+    if (r->capacityDropLogged) return;
+    r->capacityDropLogged = true;
+    char szDrops[512];
+    szDrops[0] = '\0';
+    append_capacity_drop(szDrops, sizeof(szDrops), "worldQuads/vertices",
+                         d->worldQuadsVertexLimit, SCENE_GPU_MAX_VERTICES, "vertices");
+    append_capacity_drop(szDrops, sizeof(szDrops), "worldQuads/drawcmds",
+                         d->worldQuadsDrawCmdLimit, SCENE_GPU_MAX_DRAW_CMDS, "draw commands");
+    append_capacity_drop(szDrops, sizeof(szDrops), "carDraws",
+                         d->carDraws, SCENE_GPU_MAX_CAR_DRAWS, "car draws");
+    append_capacity_drop(szDrops, sizeof(szDrops), "carShadowDraws",
+                         d->carShadowDraws, SCENE_GPU_MAX_CAR_DRAWS, "car shadow draws");
+    append_capacity_drop(szDrops, sizeof(szDrops), "flatParticleQuads",
+                         d->flatParticleQuads, SCENE_GPU_MAX_PARTICLE_VERTS, "vertices");
+    append_capacity_drop(szDrops, sizeof(szDrops), "texParticleQuads/vertices",
+                         d->texParticleQuadsVertexLimit, SCENE_GPU_MAX_PARTICLE_VERTS, "vertices");
+    append_capacity_drop(szDrops, sizeof(szDrops), "texParticleQuads/ranges",
+                         d->texParticleQuadsRangeLimit, SCENE_GPU_MAX_TEX_RANGES, "ranges");
+    SDL_Log("scene_render_gpu: queued draws dropped at capacity limits this frame:%s; "
+            "logged again only after a frame without drops", szDrops);
+}
+
 void scene_render_gpu_begin_frame(SceneRendererGPU *r)
 {
     if (!r) return;
@@ -3094,6 +3184,7 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
     r->drawCmdCount      = 0;
     r->gpuDrawCallsThisFrame = 0;
     r->gpuBindsThisFrame     = 0;
+    r->capacityDrops         = (SceneGPUCapacityDrops){0};
     r->carDrawCount      = 0;
     r->carShadowDrawCount = 0;
     r->particleVertCount    = 0;
@@ -3130,6 +3221,9 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
 
     Uint64 tQueueEnd = SDL_GetTicksNS();
     r->queueNs = tQueueEnd - r->frameStartNs;
+
+    /* Before any exit below, so a dropped frame still reports its drops. */
+    note_capacity_drops(r);
 
     if (s_clickWasPending) {
         if (s_clickHit.active) {
@@ -3978,6 +4072,22 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
                      r->submitNs            / 1000000.0,
                      (r->queueNs + r->sortRepackNs + r->uploadNs
                       + r->drawNs + r->hudPostNs + r->submitNs) / 1000000.0);
+            /* Capacity drops summed since the previous RENDER DROPS line
+             * (frames = frames with any drop; counts are rejected queue
+             * calls, see SceneGPUCapacityDrops). */
+            const SceneGPUCapacityDrops *pDropWin = &r->capacityDropsStatsWindow;
+            SDL_Log("RENDER DROPS: frames=%d worldQuads/vertices=%d "
+                     "worldQuads/drawcmds=%d carDraws=%d carShadowDraws=%d "
+                     "flatParticleQuads=%d texParticleQuads/vertices=%d "
+                     "texParticleQuads/ranges=%d",
+                     r->capacityDropFramesStatsWindow,
+                     pDropWin->worldQuadsVertexLimit, pDropWin->worldQuadsDrawCmdLimit,
+                     pDropWin->carDraws, pDropWin->carShadowDraws,
+                     pDropWin->flatParticleQuads,
+                     pDropWin->texParticleQuadsVertexLimit,
+                     pDropWin->texParticleQuadsRangeLimit);
+            r->capacityDropsStatsWindow      = (SceneGPUCapacityDrops){0};
+            r->capacityDropFramesStatsWindow = 0;
         }
     }
     return bFrameOk;
@@ -5719,8 +5829,16 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
 {
     if (!r || !r->cmdBuf) return;
     if (surfaceFlags & SURFACE_FLAG_SKIP_RENDER) return;
-    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) return;
-    if (r->drawCmdCount >= SCENE_GPU_MAX_DRAW_CMDS)  return;
+    /* Counted before the frustum cull and the texture checks below, so a
+     * dropped quad may be one that would have been skipped anyway. */
+    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) {
+        r->capacityDrops.worldQuadsVertexLimit++;
+        return;
+    }
+    if (r->drawCmdCount >= SCENE_GPU_MAX_DRAW_CMDS) {
+        r->capacityDrops.worldQuadsDrawCmdLimit++;
+        return;
+    }
     if (scene_render_gpu_quad_frustum_culled(r, verts)) return;
     s_lastUV.valid = false;
     s_lastUV.isFloorLike = false;
@@ -6229,7 +6347,10 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         }
     }
 
-    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) return;
+    if (r->vertexCount + 6 > SCENE_GPU_MAX_VERTICES) {
+        r->capacityDrops.worldQuadsVertexLimit++;
+        return;
+    }
 
     /* Near-plane fix (part 2 of 2): push each vertex forward along the camera
      * forward direction until fVz >= SCENE_GPU_NEAR.  Part 1 (backface check
@@ -6310,7 +6431,11 @@ void scene_render_gpu_queue_car_draw(SceneRendererGPU *r,
                                       int idxCount,
                                       const float mvp[16])
 {
-    if (!r || r->carDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) return;
+    if (!r) return;
+    if (r->carDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) {
+        r->capacityDrops.carDraws++;
+        return;
+    }
     SceneGPUCarDrawCmd *cmd = &r->carDraws[r->carDrawCount++];
     cmd->vertBuf    = vertBuf;
     cmd->idxBuf     = idxBuf;
@@ -6328,7 +6453,11 @@ void scene_render_gpu_queue_car_shadow_draw(SceneRendererGPU *r,
                                             int idxCount,
                                             const float mvp[16])
 {
-    if (!r || r->carShadowDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) return;
+    if (!r) return;
+    if (r->carShadowDrawCount >= SCENE_GPU_MAX_CAR_DRAWS) {
+        r->capacityDrops.carShadowDraws++;
+        return;
+    }
     SceneGPUCarDrawCmd *cmd = &r->carShadowDraws[r->carShadowDrawCount++];
     cmd->vertBuf    = vertBuf;
     cmd->idxBuf     = idxBuf;
