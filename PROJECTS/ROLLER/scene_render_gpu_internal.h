@@ -506,6 +506,32 @@ void scene_gpu_pipelines_release_all(SceneRendererGPU *r);
 float effective_screen_scale(const SceneRendererGPU *r, int viewportHeight);
 
 /* --------------------------------------------------------------------------
+ * Textures (scene_render_gpu_textures.c)
+ * -------------------------------------------------------------------------- */
+
+/* Converts `count` palette indices to RGBA8 (6-bit palette channels scaled to
+ * 0-255, index 0 transparent, magenta when pal is NULL). Used for the texture
+ * banks and the HUD upload. */
+void indexed_to_rgba(const uint8 *src, const tColor *pal,
+                     uint8 *dst, int count);
+
+/* The cached 4x4 solid texture of palette colour colorIdx (created on first
+ * use), or NULL for an index outside 0-255 or when its upload failed. */
+SDL_GPUTexture *get_flat_color_texture(SceneRendererGPU *r, int colorIdx);
+
+/* Called by scene_render_gpu_create: clears the tex_idx to handle table and
+ * creates the two samplers, the darken texture and the shade level textures. */
+void scene_gpu_textures_create(SceneRendererGPU *r, SDL_GPUDevice *device);
+
+/* Called by scene_render_gpu_destroy: releases every loaded texture bank, the
+ * flat-colour cache, the darken texture and the shade level textures. */
+void scene_gpu_textures_release_all(SceneRendererGPU *r);
+
+/* Called by scene_render_gpu_begin_frame: empties the flat-colour cache when
+ * palette[] changed since the previous frame. */
+void scene_gpu_textures_begin_frame(SceneRendererGPU *r);
+
+/* --------------------------------------------------------------------------
  * Debug tools (scene_render_gpu_debug.c)
  * -------------------------------------------------------------------------- */
 

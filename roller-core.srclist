@@ -42,6 +42,7 @@ KEEP|PROJECTS/ROLLER/scene_render.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_pipelines.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_debug.c
+KEEP|PROJECTS/ROLLER/scene_render_gpu_textures.c
 KEEP|PROJECTS/ROLLER/scene_render_software.c
 KEEP|PROJECTS/ROLLER/game_render.c
 KEEP|PROJECTS/ROLLER/game_render_hardware.c
