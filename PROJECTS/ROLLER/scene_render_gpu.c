@@ -5854,6 +5854,16 @@ static void save_picked_texture_png(const SceneGPUTextureSlot *slot, int surfIdx
  * Callers always set verts[i].u = verts[i].v = 0 (confirmed in drawtrk3.c).
  * UVs come from startsx[4] / startsy[4] globals (16.16 fixed-point).
  * -------------------------------------------------------------------------- */
+
+/* Smallest screen cross product, in square software-renderer pixels, that the
+ * floor-like back-texture test counts as back-facing. SW (POLYTEX) computes the
+ * same cross product on integer SW framebuffer coordinates and substitutes when
+ * it is positive, so its smallest back-facing value is 1. The GPU computes it on
+ * unrounded coordinates; requiring 1 square SW pixel keeps quads that are seen
+ * almost edge-on (near-zero area on screen) from switching tiles on float noise.
+ * The value is a chosen deadzone of SW size, not a measured one. */
+#define SCENE_GPU_BACK_TEX_MIN_CROSS_SW_PX2 1.0f
+
 void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
                                          const SceneRenderVertex verts[4],
                                          SceneTextureHandle texture,
@@ -5932,9 +5942,11 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
      * not a 3D world-space face-normal dot product. A fixed-vertex-order world-space normal
      * doesn't track the current screen-space winding, so it misfires on twisted/rotated
      * geometry whose face normal doesn't point "the expected way" for its winding. Ported
-     * directly from the decompiled source, with the Y-flip (GPU view-space Y-up vs SW
-     * screen-space Y-down) and the 80-unit near-camera clamp used throughout this file for
-     * screen-space tests. */
+     * from the decompiled source with the 80-unit near-camera clamp SW also applies. gsy is
+     * negated so that gsx/gsy have the orientation of SW's framebuffer (x right, y down);
+     * the cross product below then has the same sign as SW's
+     * (x0-x1)*(y0-y2) - (y0-y1)*(x0-x2), and SW substitutes when that is positive
+     * (polytex.c, confirmed by reading). */
     bool isBackTexSign = false;
     if ((surfaceFlags & SURFACE_FLAG_BACK) && slot) {
         /* Gated to isFloorLike: applying the screen-space test unconditionally regressed
@@ -5951,6 +5963,7 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
         bool backIsFloorLike = fabsf(bnrmZ) > sqrtf(bnrmX*bnrmX + bnrmY*bnrmY);
 
         float cross;
+        bool isBackFacing;
         if (backIsFloorLike) {
             const float (*M)[3] = r->proj.view;
             float gsx[4], gsy[4];
@@ -5968,23 +5981,24 @@ void scene_render_gpu_quad_world_legacy(SceneRendererGPU *r,
             bool v1eqv2 = (gsx[1] == gsx[2] && gsy[1] == gsy[2]);
             int refIdx = v1eqv2 ? 3 : 2;
             cross = (gsx[0]-gsx[1])*(gsy[0]-gsy[refIdx]) - (gsy[0]-gsy[1])*(gsx[0]-gsx[refIdx]);
+            /* gsx/gsy are view x/z and y/z (tangent units). SW framebuffer coordinates are
+             * fovScale * screenScale / 64 pixels per tangent unit on both axes (drawtrk3.c and
+             * scene_render_software.c: (screenScale * (fovScale * v / z + centre)) >> 6), so the
+             * cross product converts with the square of that factor. SW pixels rather than
+             * render pixels keep the decision independent of render scale and window size. */
+            float swPxPerTan = r->camera.fovScale * (float)r->proj.screenScale / 64.0f;
+            isBackFacing = swPxPerTan > 0.0f
+                        && cross * (swPxPerTan * swPxPerTan) > SCENE_GPU_BACK_TEX_MIN_CROSS_SW_PX2;
         } else {
-            /* Original world-space face-normal dot product (kept for non-floor-like quads). */
+            /* World-space face-normal dot product for non-floor-like quads; no deadzone. */
             cross = bnrmX*(r->camera.viewX - verts[0].x)
                   + bnrmY*(r->camera.viewY - verts[0].y)
                   + bnrmZ*(r->camera.viewZ - verts[0].z);
+            isBackFacing = cross < 0.0f;
         }
         s_lastUV.backDot = cross;
         s_lastUV.backOrigIdx = surfIdx;
-        /* Deadzone around zero: SW computes this test on actual integer screen pixels at its
-         * native low resolution, which stabilizes borderline cases our continuous-float
-         * screen-space proxy doesn't reproduce -- the same quad's cross value can land on
-         * opposite sides of zero at a razor-thin magnitude (~0.1) between drive directions,
-         * flip-flopping the substitution even though SW shows the same texture both ways.
-         * Treating small-magnitude crossings as "not clearly back-facing" avoids that; the
-         * threshold is a judgment call, not derived. Only needed for the floor-like/screen-space
-         * path -- the world-space path for walls never needed one. */
-        if (backIsFloorLike ? (cross < -1.0f) : (cross < 0.0f)) {
+        if (isBackFacing) {
             int newType = texture_back[256 * slot->tex_idx + surfIdx];
             int newIdx  = newType & SURFACE_MASK_TEXTURE_INDEX;
             if (newIdx >= 0 && newIdx < slot->numTiles) {
