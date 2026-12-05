@@ -26,6 +26,14 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
  * player's view doesn't inherit the other's camera-relative computation. */
 void game_render_hw_draw_car_name_tag(int carIdx, const GameRenderCarPose *pose, int viewSlot);
 
+/* Draw one car's smoke, fire and explosion particles (CarSpray) in GPU mode.
+ * SW draws them inside DisplayCarWithPose (car.c), which does not run in GPU
+ * mode. Call right after game_render_hw_draw_car for the same car and view:
+ * each particle's depth is clamped to the view-depth span of the body that
+ * call drew. r may be NULL (no clamp then). */
+void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
+                                   const GameRenderCarPose *pose);
+
 /* Reset all name-tag EMA smoothing state (both scrX and scrY, every car/view
  * slot) to uninitialised. Call on any SW<->GPU render-mode switch: while GPU
  * mode is inactive this smoothing state goes stale (frozen at wherever it was

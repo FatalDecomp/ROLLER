@@ -1016,8 +1016,7 @@ void game_render_draw_car(GameRenderer *renderer, int carIdx,
             game_render_hw_draw_car(renderer->hw, renderer->gpu, carIdx, pose, options);
             game_render_hw_draw_car_name_tag(carIdx, pose, renderer->activeViewSlot);
         }
-        CarRenderPose sw_pose = { pose->position, pose->yaw, pose->pitch, pose->roll };
-        DisplayCarSmoke(carIdx, &sw_pose);
+        game_render_hw_draw_car_smoke(renderer->hw, carIdx, pose);
     }
 #endif
 }

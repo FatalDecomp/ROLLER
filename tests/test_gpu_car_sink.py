@@ -48,9 +48,11 @@ class GpuCarSinkTests(unittest.TestCase):
 
     def test_pull_is_applied_to_the_grounded_body_before_it_is_queued(self) -> None:
         body = function_body(read(HARDWARE), "void game_render_hw_draw_car(")
-        pull = body.index("apply_sink_pull(mvp, car_sink_pull(")
+        sink = body.index("float bodyPull = car_sink_pull(")
+        pull = body.index("apply_sink_pull(mvp, bodyPull);")
         queue = body.index("scene_render_gpu_queue_car_draw(", pull)
         shadow = body.index("grounded_shadow_pieces(")
+        self.assertLess(sink, pull)
         self.assertLess(pull, queue)
         self.assertLess(queue, shadow)
         self.assertEqual(body.count("apply_sink_pull(mvp,"), 1)

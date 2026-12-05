@@ -634,8 +634,8 @@ SDL_GPUTexture *scene_render_gpu_flush_secondary_view(SceneRendererGPU *r, int s
     }
 
     /* ---- Real smoke/spray/firework particles: draw THIS view's own delta ----
-     * game_render_quad_screen queues real smoke (DisplayCarSmoke) and spray/
-     * firework particles (func2.c draw_smoke) into the same texParticle arrays
+     * Real smoke (game_render_hw_draw_car_smoke) and spray/firework particles
+     * (func2.c draw_smoke) are queued into the same texParticle arrays
      * used for the composite quad (see the comment above savedTexParticleVertCount).
      * They're NOT drawn by the trimmed draw_cmd_kind pass below. Left alone,
      * they would survive the discard/restore below and be drawn by the shared

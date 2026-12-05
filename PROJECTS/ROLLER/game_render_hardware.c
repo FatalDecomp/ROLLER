@@ -66,9 +66,20 @@ typedef struct {
     int             designIdx;
 } GRHWCarMesh;
 
+/* View-depth span of one car's drawn body in the view being queued. Recorded
+ * by game_render_hw_draw_car, used once by game_render_hw_draw_car_smoke for
+ * the same car right after it (game_render_draw_car calls them in that order
+ * for each car and view). */
+typedef struct {
+    bool  valid;
+    float minZ, maxZ;     /* view depth of the nearest and farthest hitbox corner */
+    float pullFraction;   /* the body's sink pull (apply_sink_pull), 0 when none */
+} GRHWSmokeSpan;
+
 struct GameRendererHardware {
     SDL_GPUDevice *device;
     GRHWCarMesh    meshes[GAME_RENDER_HW_NUM_CARS];
+    GRHWSmokeSpan  smokeSpan[GAME_RENDER_HW_NUM_CARS];
 };
 
 /* Smoothed scrX/scrY for each car's name tag (EMA filter, -1 = uninitialised).
@@ -1184,6 +1195,29 @@ static float shadow_pull_fraction(const float vp[16], const float centreWorld[3]
     return pullFraction < GRHW_SINK_MAX_FRACTION ? pullFraction : GRHW_SINK_MAX_FRACTION;
 }
 
+/* Records the view-depth span of the drawn body for this car's smoke: the
+ * 8 hitbox corners (which contain every vertex of the car) through Mworld,
+ * the body's car-to-world matrix as drawn, and the pull applied to the body. */
+static void record_smoke_span(GRHWSmokeSpan *span, int designIdx, const float Mworld[16],
+                              const float vp[16], float pullFraction)
+{
+    const tVec3 *hb = CarBox.hitboxAy[designIdx];
+    float minZ = 0.0f, maxZ = 0.0f;
+    for (int k = 0; k < 8; k++) {
+        float w[3];
+        for (int row = 0; row < 3; row++)
+            w[row] = Mworld[0 + row] * hb[k].fX + Mworld[4 + row] * hb[k].fY
+                   + Mworld[8 + row] * hb[k].fZ + Mworld[12 + row];
+        float depth = view_depth(vp, w);
+        if (k == 0 || depth < minZ) minZ = depth;
+        if (k == 0 || depth > maxZ) maxZ = depth;
+    }
+    span->minZ = minZ;
+    span->maxZ = maxZ;
+    span->pullFraction = pullFraction;
+    span->valid = true;
+}
+
 /* ==========================================================================
  * Lifecycle
  * ========================================================================== */
@@ -1226,6 +1260,9 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
 {
     if (!r || !scene || !pose) return;
     if (carIdx < 0 || carIdx >= GAME_RENDER_HW_NUM_CARS) return;
+    /* Set again below once the body is queued; a car that is not drawn
+     * leaves its smoke without a span. */
+    r->smokeSpan[carIdx].valid = false;
 
     GRHWCarMesh *mesh = &r->meshes[carIdx];
     bool wantAdvanced = (textures_off & TEX_OFF_ADVANCED_CARS) != 0;
@@ -1293,10 +1330,12 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         /* Body: pulled toward this view's eye by as much as it dips under the
          * drawn road (0 when it does not), so it is drawn whole as in SW. vp is
          * the camera of the view being queued (main, mirror, 2P or cinema). */
-        apply_sink_pull(mvp, car_sink_pull(&ground, designIdx, M, vp));
+        float bodyPull = car_sink_pull(&ground, designIdx, M, vp);
+        apply_sink_pull(mvp, bodyPull);
         scene_render_gpu_queue_car_draw(scene,
             vertBuf, mesh->indexBuf, mesh->atlas,
             0, mesh->bodyIndexCount, mvp);
+        record_smoke_span(&r->smokeSpan[carIdx], designIdx, Mcar_chunk, vp, bodyPull);
 
         /* Shadow: one piece, or two when the footprint crosses a chunk joint,
          * each vertex on the drawn ground beneath it. 16 cars need at most 32
@@ -1332,6 +1371,7 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         scene_render_gpu_queue_car_draw(scene,
             vertBuf, mesh->indexBuf, mesh->atlas,
             0, mesh->bodyIndexCount, mvp);
+        record_smoke_span(&r->smokeSpan[carIdx], designIdx, M, vp, 0.0f);
 
         /* Shadow: replicate car.c:1339-1431's full branch choice for this
          * car's own airborne shadow (3 cases, matching SW exactly):
@@ -1725,6 +1765,286 @@ void game_render_hw_draw_car_name_tag(int carIdx, const GameRenderCarPose *pose,
         scene_render_gpu_screen_quad_textured(gpu, tNdcX, tNdcY, teamTex, 1.0f, 1.0f, 1.0f, 1.0f);
     }
 }
+
+/* ==========================================================================
+ * Car smoke, fire and explosion particles (GPU mode)
+ * ========================================================================== */
+
+/* Extra GPU depth bias for MAYTE's nitro flame specifically (on top of the
+ * general 0.000002f rounding bias below) -- tuned live via debug-overlay
+ * slider against the car body it sits closest to. */
+#define MAYTE_FLAME_DEPTH_BIAS 0.0001f
+
+/* Queues one particle quad on the GPU the way game_render_quad_screen's GPU
+ * branch does for a quad without a palette remap: colour from the palette
+ * entry in the low byte, alpha 0.5 with SURFACE_FLAG_TRANSPARENT, the
+ * particle tile of texture slot 18 with SURFACE_FLAG_APPLY_TEXTURE, and flat
+ * colour when that flag is clear or the tile is missing. Uses the particle
+ * depth set right before it. */
+static void queue_smoke_quad(SceneRendererGPU *gpu, int surf,
+                             const float ndcX[4], const float ndcY[4])
+{
+    const tColor *c = &palette[surf & 0xFF];
+    float cr = (float)c->byR / 63.0f;
+    float cg = (float)c->byG / 63.0f;
+    float cb = (float)c->byB / 63.0f;
+    float ca = (surf & SURFACE_FLAG_TRANSPARENT) ? 0.5f : 1.0f;
+    if ((surf & SURFACE_FLAG_APPLY_TEXTURE) != 0
+        && game_render_get_texture_handle(g_pGameRenderer, 18) != TEXTURE_HANDLE_INVALID) {
+        SDL_GPUTexture *tex = scene_render_gpu_get_particle_tile_texture(
+            gpu, 18, surf & SURFACE_MASK_TEXTURE_INDEX);
+        if (tex && scene_render_gpu_screen_quad_textured(gpu, ndcX, ndcY, tex, cr, cg, cb, ca))
+            return;
+    }
+    scene_render_gpu_screen_quad_flat(gpu, ndcX, ndcY, cr, cg, cb, ca);
+}
+
+/* View depth at which a particle is depth-tested. SW draws a car and its
+ * particles as one object in the track's painter order, so world geometry
+ * covers a particle exactly when it covers the car; the particle's own depth
+ * only orders it against the car's own polygons (car.c DisplayCarWithPose,
+ * CarZOrder). Clamping the depth to the drawn body's view-depth span comes
+ * close to that rule against walls (SW decides per wall piece, the depth test
+ * per pixel, so wall pixels inside the span still compare with the particle's
+ * own depth) and keeps the order against the body. Explosions
+ * (type 2) are tested at the body's nearest corner: SW sorts them in front of
+ * every polygon of their car (CarZOrder key minus 32768). The body's sink pull
+ * scales the result like it scales the body. Without a span (body not drawn)
+ * the particle's own depth is used. */
+static float smoke_test_depth(const GRHWSmokeSpan *span, float camZ, bool explosion)
+{
+    if (!span->valid) return camZ;
+    float nearZ = span->minZ > SCENE_GPU_NEAR ? span->minZ : SCENE_GPU_NEAR;
+    float farZ  = span->maxZ > nearZ ? span->maxZ : nearZ;
+    float z = camZ;
+    if (explosion || z < nearZ) z = nearZ;
+    else if (z > farZ)          z = farZ;
+    return z * (1.0f - span->pullFraction);
+}
+
+/* GPU depth for a view depth, matching the perspective formula in build_mvp.
+ * Tiny forward bias covers CPU vs GPU float rounding (a few ULPs).
+ * Keep it minimal so crash-smoke at wall depth doesn't bleed through.
+ * MAYTE's nitro flame sits low and close to the car body -- the tiny bias
+ * above isn't quite enough to keep it from being clipped by the car's own
+ * mesh on the GPU path (SW's own depth-sort doesn't have this issue). */
+static float smoke_ndc_depth(float z, bool mayte)
+{
+    float ndcZ = (z - SCENE_GPU_NEAR) * (SCENE_GPU_FAR / (SCENE_GPU_FAR - SCENE_GPU_NEAR)) / z;
+    ndcZ -= 0.000002f;
+    if (mayte)
+        ndcZ -= MAYTE_FLAME_DEPTH_BIAS;
+    if (ndcZ < 0.0f) ndcZ = 0.0f;
+    return ndcZ;
+}
+
+/* One live particle of a car in front of the near plane: its CarSpray slot,
+ * camera-space centre and SW draw-order key. */
+typedef struct {
+    int   slot;
+    float vx, vy, camZ;
+    float key;
+} GRHWSmokeItem;
+
+/* Draw smoke/spray particles for a car using proper 3D perspective projection.
+ * In the SW path this is handled inside DisplayCarWithPose (car.c ~1762).
+ * In GPU mode DisplayCarWithPose does not run, so we call this separately. */
+void game_render_hw_draw_car_smoke(GameRendererHardware *r, int carIdx,
+                                   const GameRenderCarPose *pose)
+{
+    tCar *pCar = &Car[carIdx];
+    bool mayte = pCar->byCarDesignIdx == CAR_DESIGN_MAYTE;
+
+    /* The span game_render_hw_draw_car just recorded for this car's body in
+     * this view; used once. */
+    GRHWSmokeSpan span = { 0 };
+    if (r && carIdx >= 0 && carIdx < GAME_RENDER_HW_NUM_CARS) {
+        span = r->smokeSpan[carIdx];
+        r->smokeSpan[carIdx].valid = false;
+    }
+
+    int iMotionX = 0, iMotionY = 0, iMotionZ = 0;
+    if (pCar->nCurrChunk != -1 && !paused) {
+        iMotionX = pCar->iRollMotion;
+        iMotionY = pCar->iPitchMotion;
+        iMotionZ = pCar->iYawMotion;
+    }
+    int iRoll     = (pCar->iRollCameraOffset + iMotionX + pose->roll  + pCar->iRollDynamicOffset) & 0x3FFF;
+    int iYawAngle = ((int16)iMotionZ + pose->yaw)   & 0x3FFF;
+    int iPitch    = ((uint16)pCar->iPitchCameraOffset + (uint16)(int16)iMotionY
+                   + (uint16)pCar->iPitchDynamicOffset + (uint16)pose->pitch) & 0x3FFF;
+
+    float fRotMat00 = tcos[iYawAngle] * tcos[iPitch];
+    float fRotMat01 = tsin[iYawAngle] * tcos[iPitch];
+    float fRotMat02 = tsin[iPitch];
+    float fRotMat10 = (float)tcos[iYawAngle] * fRotMat02 * tsin[iRoll] - tsin[iYawAngle] * tcos[iRoll];
+    float fRotMat11 = -tsin[iYawAngle] * fRotMat02 * tcos[iRoll] + tcos[iYawAngle] * tsin[iRoll];
+    float fRotMat12 = tsin[iYawAngle] * fRotMat02 * tsin[iRoll] + tcos[iYawAngle] * tcos[iRoll];
+    float fRotMat20 = -(float)tcos[iYawAngle] * fRotMat02 * tcos[iRoll] - tsin[iYawAngle] * tsin[iRoll];
+    float fRotMat21 = -tsin[iRoll] * tcos[iPitch];
+    float fRotMat22 = (float)(tcos[iPitch] * tcos[iRoll]);
+
+    float fCarPosX = pose->position.fX;
+    float fCarPosY = pose->position.fY;
+    float fCarPosZ = pose->position.fZ;
+
+    int iCurrChunk = pCar->nCurrChunk;
+    float *pChunk = (iCurrChunk >= 0 && iCurrChunk < TRAK_LEN) ? (float *)&localdata[iCurrChunk] : NULL;
+
+    tCarSpray *pSprayArray = CarSpray[carIdx];
+
+    /* In split view game_render_quad_screen sends particles to the SW overlay,
+     * which needs SW pixel positions. Otherwise the corners are projected
+     * from camera space with the scene's own projection (as the name tags
+     * are), so particles stay on their car in "(native)" render scale, in the
+     * mirrors and with the FOV setting, where the SW pixel projection
+     * (winw/winh) differs from the GPU viewport. */
+    SceneRendererGPU *gpu = game_render_is_split_screen(g_pGameRenderer)
+                            ? NULL : game_render_get_gpu(g_pGameRenderer);
+    /* Camera units per final screen pixel at view depth 1: the SW pixel
+     * formula (VIEWDIST * x / z * scr_size / 64) inverted, as in the name tags.
+     * Multiplied by a view depth it turns a SW pixel size into a camera-space
+     * size at that depth. */
+    double pixToFv = (64.0 / (double)scr_size) / (double)VIEWDIST;
+
+    /* Camera-space centre of every live particle in front of the near plane,
+     * kept in draw order: back to front by SW's CarZOrder key (view depth,
+     * minus 32768 for explosions so they come last), as DisplayCarWithPose
+     * sorts them (carZcmp). Equal keys keep slot order. Particles write no
+     * depth on the GPU, so this order decides how one car's tiles overlap. */
+    GRHWSmokeItem items[32];
+    int itemCount = 0;
+    for (int i = 0; i < 32; i++) {
+        tCarSpray *p = &pSprayArray[i];
+        if (p->iLifeTime <= 0) continue;
+
+        float px = p->position.fX, py = p->position.fY, pz = p->position.fZ;
+
+        float wx = px * fRotMat00 + py * fRotMat10 + pz * fRotMat20 + fCarPosX;
+        float wy = px * fRotMat01 + py * fRotMat12 + pz * fRotMat11 + fCarPosY;
+        float wz = px * fRotMat02 + py * fRotMat21 + pz * fRotMat22 + fCarPosZ;
+
+        if (pChunk) {
+            float iwx = wx, iwy = wy, iwz = wz;
+            wx = (float)(pChunk[1] * iwy + pChunk[0] * iwx + pChunk[2] * iwz - pChunk[9]);
+            wy = pChunk[3] * iwx + pChunk[4] * iwy + pChunk[5] * iwz - pChunk[10];
+            wz = (float)(pChunk[6] * iwx + pChunk[7] * iwy + pChunk[8] * iwz - pChunk[11]);
+        }
+
+        float dx = wx - viewx, dy = wy - viewy, dz = wz - viewz;
+        float vx = (float)(dx * vk1 + dy * vk4 + dz * vk7);
+        float vy = (float)(dx * vk2 + dy * vk5 + dz * vk8);
+        float camZ = (float)(dx * vk3 + dy * vk6 + dz * vk9);
+        if (camZ <= SCENE_GPU_NEAR) continue;
+
+        GRHWSmokeItem item = { i, vx, vy, camZ,
+                               (uint8)p->iType == 2 ? camZ + -32768.0f : camZ };
+        int at = itemCount++;
+        while (at > 0 && items[at - 1].key < item.key) {
+            items[at] = items[at - 1];
+            at--;
+        }
+        items[at] = item;
+    }
+
+    for (int n = 0; n < itemCount; n++) {
+        tCarSpray *p = &pSprayArray[items[n].slot];
+        float px = p->position.fX, py = p->position.fY, pz = p->position.fZ;
+        float vx = items[n].vx, vy = items[n].vy, camZ = items[n].camZ;
+
+        float invZ = 1.0f / camZ;
+        int sx = hw_d2i((double)VIEWDIST * vx * invZ + xbase) * scr_size >> 6;
+        int sy = (scr_size * (199 - hw_d2i((double)VIEWDIST * vy * invZ + ybase))) >> 6;
+
+        float gndcZ = smoke_ndc_depth(smoke_test_depth(&span, camZ, (uint8)p->iType == 2), mayte);
+
+        float ndcX[4], ndcY[4];
+        if ((uint8)p->iType == 1) {
+            float vx2 = px + p->velocity.fX, vy2 = py + p->velocity.fY, vz2 = pz + p->velocity.fZ;
+            float wx2 = vx2 * fRotMat00 + vy2 * fRotMat10 + vz2 * fRotMat20 + fCarPosX;
+            float wy2 = vx2 * fRotMat01 + vy2 * fRotMat12 + vz2 * fRotMat11 + fCarPosY;
+            float wz2 = vx2 * fRotMat02 + vy2 * fRotMat21 + vz2 * fRotMat22 + fCarPosZ;
+            if (pChunk) {
+                float iwx = wx2, iwy = wy2, iwz = wz2;
+                wx2 = (float)(pChunk[1] * iwy + pChunk[0] * iwx + pChunk[2] * iwz - pChunk[9]);
+                wy2 = pChunk[3] * iwx + pChunk[4] * iwy + pChunk[5] * iwz - pChunk[10];
+                wz2 = (float)(pChunk[6] * iwx + pChunk[7] * iwy + pChunk[8] * iwz - pChunk[11]);
+            }
+            float dx2 = wx2 - viewx, dy2 = wy2 - viewy, dz2 = wz2 - viewz;
+            float svx = (float)(dx2 * vk1 + dy2 * vk4 + dz2 * vk7);
+            float svy = (float)(dx2 * vk2 + dy2 * vk5 + dz2 * vk8);
+            float camZ2 = (float)(dx2 * vk3 + dy2 * vk6 + dz2 * vk9);
+            float clamp2 = camZ2 < SCENE_GPU_NEAR ? SCENE_GPU_NEAR : camZ2;
+            float invZ2 = 1.0f / clamp2;
+
+            int iTemp = (scr_size * hw_d2i((double)VIEWDIST * p->fSize * invZ)) >> 6;
+            uint32 surf = p->iColor | SURFACE_FLAG_FLIP_BACKFACE;
+            if (!gpu) {
+                int sx2 = hw_d2i((double)VIEWDIST * svx * invZ2 + xbase) * scr_size >> 6;
+                int sy2 = (scr_size * (199 - hw_d2i((double)VIEWDIST * svy * invZ2 + ybase))) >> 6;
+                CarPol.iSurfaceType  = surf;
+                CarPol.uiNumVerts    = 4;
+                CarPol.vertices[0].x = sx2 + iTemp; CarPol.vertices[0].y = sy2;
+                CarPol.vertices[1].x = sx2 - iTemp; CarPol.vertices[1].y = sy2;
+                CarPol.vertices[2].x = sx  - iTemp; CarPol.vertices[2].y = sy;
+                CarPol.vertices[3].x = sx  + iTemp; CarPol.vertices[3].y = sy;
+                if ((surf & SURFACE_FLAG_APPLY_TEXTURE) == 0)
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
+                else
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+                continue;
+            }
+
+            /* Tail corners at clamp2, head corners at camZ. The half width is
+             * iTemp screen pixels at both ends, as in SW. */
+            double wTail = (double)iTemp * pixToFv * (double)clamp2;
+            double wHead = (double)iTemp * pixToFv * (double)camZ;
+            scene_render_gpu_project_to_ndc(gpu, (double)svx + wTail, svy, clamp2, &ndcX[0], &ndcY[0]);
+            scene_render_gpu_project_to_ndc(gpu, (double)svx - wTail, svy, clamp2, &ndcX[1], &ndcY[1]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx  - wHead, vy,  camZ,   &ndcX[2], &ndcY[2]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx  + wHead, vy,  camZ,   &ndcX[3], &ndcY[3]);
+
+            scene_render_gpu_set_particle_ndcz(gpu, gndcZ);
+            /* v0,v1 are at the tail (camZ2); v2,v3 are at the head (camZ).
+             * Supply per-vertex depth so the GPU interpolates Z across the quad
+             * instead of using the head's flat depth for the whole trail. */
+            if (camZ2 > SCENE_GPU_NEAR) {
+                float tailNdcZ = smoke_ndc_depth(smoke_test_depth(&span, camZ2, false), mayte);
+                const float ndcZv[4] = {tailNdcZ, tailNdcZ, gndcZ, gndcZ};
+                scene_render_gpu_set_particle_ndcz_pervertex(gpu, ndcZv);
+            }
+            queue_smoke_quad(gpu, (int)surf, ndcX, ndcY);
+        } else {
+            float proj = (double)VIEWDIST * p->fSize * invZ;
+            int iSize = hw_d2i(proj);
+            if (iSize <= 0 || iSize >= 100) continue;
+            int scSize = (scr_size * iSize) >> 6;
+            if (!gpu) {
+                CarPol.iSurfaceType  = p->iColor;
+                CarPol.uiNumVerts    = 4;
+                CarPol.vertices[0].x = sx + scSize; CarPol.vertices[0].y = sy - scSize;
+                CarPol.vertices[1].x = sx - scSize; CarPol.vertices[1].y = sy - scSize;
+                CarPol.vertices[2].x = sx - scSize; CarPol.vertices[2].y = sy + scSize;
+                CarPol.vertices[3].x = sx + scSize; CarPol.vertices[3].y = sy + scSize;
+                if ((CarPol.iSurfaceType & SURFACE_FLAG_APPLY_TEXTURE) == 0)
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, TEXTURE_HANDLE_INVALID, NULL);
+                else
+                    game_render_quad_screen(g_pGameRenderer, &CarPol, game_render_get_texture_handle(g_pGameRenderer, 18), NULL);
+                continue;
+            }
+
+            /* Half size of scSize screen pixels, as in SW; screen up is +vy. */
+            double half = (double)scSize * pixToFv * (double)camZ;
+            scene_render_gpu_project_to_ndc(gpu, (double)vx + half, (double)vy + half, camZ, &ndcX[0], &ndcY[0]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx - half, (double)vy + half, camZ, &ndcX[1], &ndcY[1]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx - half, (double)vy - half, camZ, &ndcX[2], &ndcY[2]);
+            scene_render_gpu_project_to_ndc(gpu, (double)vx + half, (double)vy - half, camZ, &ndcX[3], &ndcY[3]);
+            scene_render_gpu_set_particle_ndcz(gpu, gndcZ);
+            queue_smoke_quad(gpu, p->iColor, ndcX, ndcY);
+        }
+    }
+}
+
 
 void game_render_hw_draw_fps_overlay(void)
 {
