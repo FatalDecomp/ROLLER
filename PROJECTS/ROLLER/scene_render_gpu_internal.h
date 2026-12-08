@@ -20,7 +20,7 @@
 #define SCENE_GPU_MAX_CAR_DRAWS      32   /* 16 cars × up to 2 draws each (body + shadow) */
 #define SCENE_GPU_MAX_PARTICLE_VERTS (576 * 6) /* 18 cars × 32 particles × 6 verts per quad */
 #define SCENE_GPU_MAX_TEX_RANGES     (SCENE_GPU_MAX_PARTICLE_VERTS / 6) /* one range per quad worst case */
-#define SCENE_GPU_MAX_SECONDARY_VIEWS 2 /* rearview/side mirror uses slot 0; 2-player uses slots 0/1;
+#define SCENE_GPU_MAX_SECONDARY_VIEWS 2 /* rear-view mirror or team-mate inset uses slot 0; 2-player uses slots 0/1;
                                           * CINEMA cheat letterbox also reuses slot 0 (mutually
                                           * exclusive with mirror/2P per frame, see 3d.c control flow) */
 #define SCENE_GPU_MAX_SECONDARY_TARGET_DIMENSION 8192
@@ -350,7 +350,7 @@ struct SceneRendererGPU {
      * so the next queued scene starts clean. Indexed by slot so multiple
      * secondary views can coexist within one frame without one flush's
      * render pass overwriting another's texture before it's composited --
-     * used by the rearview/side mirror (slot 0 only) and 2-player split
+     * used by the rear-view mirror or team-mate inset (slot 0 only) and 2-player split
      * screen (slot 0 = player 1, slot 1 = player 2). */
     SDL_GPUTexture *secondaryColorTex[SCENE_GPU_MAX_SECONDARY_VIEWS];
     SDL_GPUTexture *secondaryDepthTex[SCENE_GPU_MAX_SECONDARY_VIEWS];

@@ -39,7 +39,10 @@ extern float g_fContrast;        /* contrast; 1.0 = neutral */
 extern float g_fVigStrength;     /* vignette strength; 0.0 = off */
 extern float g_fBrightness;      /* additive brightness; 0.0 = neutral */
 extern float g_fFovMultiplier;   /* FOV multiplier; 1.0 = native */
-extern float g_fMirrorFov;       /* rearview/side mirror FOV multiplier; 0.75 = default (matches SW), <1 = zoom in, >1 = zoom out */
+extern float g_fMirrorViewScale; /* GPU rear mirror and team-mate inset: view size relative to SW; 1.0 = SW (default), larger = wider */
+#define MIRROR_VIEW_SCALE_MIN  1.0f /* SW's own mirror view */
+#define MIRROR_VIEW_SCALE_MAX  2.0f
+#define MIRROR_VIEW_SCALE_STEP 0.1f /* keeps both mirror viewports whole pixels in SVGA and VGA */
 extern bool  g_bEmulateSoftwareTrackBorders; /* true = emulate SW extra-dark track-darken quad borders */
 extern bool  g_bWireframe;       /* wireframe rendering */
 extern int   g_iCullMode;        /* 0=default, 1=none, 2=back, 3=front — debug only, not saved */

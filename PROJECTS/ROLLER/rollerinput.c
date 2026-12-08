@@ -18,6 +18,7 @@
 #include "web_gamepad_axis.h"
 #endif
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3453,9 +3454,20 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
     return 1;
   }
 
-  if (InputStringEqualsNoCase(szName, "MirrorFov")) {
-    g_fMirrorFov = (float)atof(szValue);
-    if (g_fMirrorFov <= 0.1f) g_fMirrorFov = 0.75f;
+  /* "MirrorFov" was the mirror slider on a different base (its 0.75 default
+   * did not equal SW). Its values do not carry over to MirrorViewScale, so the
+   * key is read and dropped; the next save no longer writes it. */
+  if (InputStringEqualsNoCase(szName, "MirrorFov"))
+    return 1;
+
+  if (InputStringEqualsNoCase(szName, "MirrorViewScale")) {
+    float fValue = (float)atof(szValue);
+    if (!(fValue >= MIRROR_VIEW_SCALE_MIN))       /* also catches NaN */
+      fValue = MIRROR_VIEW_SCALE_MIN;
+    if (fValue > MIRROR_VIEW_SCALE_MAX)
+      fValue = MIRROR_VIEW_SCALE_MAX;
+    /* Snap to the slider's steps, which keep the mirror viewport whole pixels. */
+    g_fMirrorViewScale = roundf(fValue / MIRROR_VIEW_SCALE_STEP) * MIRROR_VIEW_SCALE_STEP;
     return 1;
   }
 
@@ -3898,7 +3910,7 @@ void InputSaveConfig(void)
   fprintf(fp, "VigStrength=%.2f\n", g_fVigStrength);
   fprintf(fp, "Brightness=%.2f\n", g_fBrightness);
   fprintf(fp, "FovMultiplier=%.2f\n", g_fFovMultiplier);
-  fprintf(fp, "MirrorFov=%.2f\n", g_fMirrorFov);
+  fprintf(fp, "MirrorViewScale=%.1f\n", g_fMirrorViewScale);
   {
     const char *fps_pos[] = { "Off", "TopLeft", "TopRight", "BottomLeft", "BottomRight" };
     int idx = (g_iFpsDisplay >= 0 && g_iFpsDisplay <= 4) ? g_iFpsDisplay : 0;

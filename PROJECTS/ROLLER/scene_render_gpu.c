@@ -509,6 +509,11 @@ void scene_render_gpu_set_fov_multiplier(SceneRendererGPU *r, float mult)
     r->fovMultiplier = (mult > 0.1f) ? mult : 1.0f;
 }
 
+float scene_render_gpu_get_fov_multiplier(const SceneRendererGPU *r)
+{
+    return r ? r->fovMultiplier : 1.0f;
+}
+
 void scene_render_gpu_set_emulate_software_track_darken_border(SceneRendererGPU *r, bool enabled)
 {
     if (!r) return;

@@ -143,6 +143,9 @@ void scene_render_gpu_set_brightness(SceneRendererGPU *r, float brightness);
 
 /* mult: FOV multiplier on top of game camera; 1.0 = native, <1 = zoom in, >1 = zoom out */
 void scene_render_gpu_set_fov_multiplier(SceneRendererGPU *r, float mult);
+/* The multiplier in use (1.0 when r is NULL). Lets a secondary view set its
+ * own value and put the previous one back afterwards. */
+float scene_render_gpu_get_fov_multiplier(const SceneRendererGPU *r);
 
 /* enabled: true = emulate SW rasterizer's extra-dark one-pixel track-darken quad border */
 void scene_render_gpu_set_emulate_software_track_darken_border(SceneRendererGPU *r, bool enabled);
@@ -267,7 +270,8 @@ void scene_render_gpu_secondary_view_will_queue(SceneRendererGPU *r);
  * set) into a small dedicated offscreen colour target instead of the main
  * swapchain, then reset the shared per-frame draw-command/vertex state so
  * the NEXT queued scene (e.g. the main view, or another secondary view)
- * starts clean. Used by the rearview/side mirror (slot 0) and 2-player
+ * starts clean. Used by the rear-view mirror and the team-mate inset
+ * (slot 0), the CINEMA letterbox (slot 0) and 2-player
  * split screen (slot 0 = player 1, slot 1 = player 2).
  * slot: which persistent offscreen texture to render into (0..
  * SCENE_GPU_MAX_SECONDARY_VIEWS-1) -- each slot keeps its own texture so
