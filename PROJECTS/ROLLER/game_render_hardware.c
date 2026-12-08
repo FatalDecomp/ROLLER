@@ -440,9 +440,19 @@ static bool build_car_mesh(SDL_GPUDevice *dev, int carIdx,
             v0b = v1b = whiteV;
         }
 
+        /* Each vertex keeps the texture corner it has on the front face
+         * ({u1,v0}, {u0,v0}, {u0,v1}, {u1,v1} for vertices 0-3), so slot v,
+         * which holds vertex 3 - v, takes corner 3 - v. SW draws the back side
+         * with the polygon's own vertex order and corners; for a polygon facing
+         * away on screen POLYTEX swaps vertices 0/1 and 2/3 together with their
+         * u, so every vertex keeps its corner there too (polytex.c 534-592,
+         * ed_surface_compute_render_uvs). Corner v for slot v would turn the
+         * back texture upside down; on the inside of the wheel panels (tile 1:
+         * solid black top, rounded bottom with transparent corners) that shows
+         * as black wedges below the car. */
         int baseVert = vertCount;
         float uvsBack[4][2] = {
-            { u1b, v0b }, { u0b, v0b }, { u0b, v1b }, { u1b, v1b }
+            { u1b, v1b }, { u0b, v1b }, { u0b, v0b }, { u1b, v0b }
         };
         for (int v = 0; v < 4; v++) {
             uint8 vi = pols[p].verts[3 - v];  /* reversed vertex order */
