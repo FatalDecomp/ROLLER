@@ -118,5 +118,20 @@ class DrawnGroundShadowTests(unittest.TestCase):
         self.assertIn("return (h * t->n[2] / cosRay + GRHW_DRAWN_MARGIN) / len;", need)
 
 
+class DrawnGroundBodyTests(unittest.TestCase):
+    """The body pull keeps its physics term and adds the drawn ground term."""
+
+    def test_body_pull_uses_the_larger_of_both_terms(self) -> None:
+        body = function_body(read("game_render_hardware.c"), "static float car_sink_pull(")
+        physics = body.index("float physicsPull = pull.pullFraction < limit ? pull.pullFraction : limit;")
+        drawn = body.index("drawn_need_triangle(d, hitbox[0], hitbox[1], hitbox[2], g->eye, GRHW_SINK_MIN_DEPTH)")
+        self.assertLess(physics, drawn)
+        self.assertIn("drawn_need_triangle(d, hitbox[0], hitbox[2], hitbox[3], g->eye, GRHW_SINK_MIN_DEPTH)", body)
+        self.assertIn("drawn_need_point(d, hitbox[k], g->eye, GRHW_SINK_MIN_DEPTH)", body)
+        self.assertIn("GRHW_SINK_MAX_PULL / maxDepth", body)
+        self.assertIn("GRHW_DRAWN_MAX_PULL / maxDepth", body)
+        self.assertIn("return physicsPull > drawnPull ? physicsPull : drawnPull;", body)
+
+
 if __name__ == "__main__":
     unittest.main()

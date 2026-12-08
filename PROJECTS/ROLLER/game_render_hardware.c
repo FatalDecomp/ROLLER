@@ -1408,8 +1408,9 @@ static void sink_pull_point(GRHWGround *g, int slot, const float p[3], GRHWSinkP
  * Measured points: the 8 hitbox corners, each in the chunk it lies in, and
  * every point where a hitbox edge crosses a joint, against both chunks (the
  * ridge at a crest). The hitbox contains every vertex of the car, and the
- * road of one chunk is a plane apart from bank twist and shoulders, so on the
- * road these points bound the dip of the whole car. */
+ * physics road of one chunk is a plane apart from bank twist and shoulders,
+ * so on the road these points bound the dip under the physics ground. The dip
+ * under the drawn ground triangles is measured separately below. */
 static float car_sink_pull(GRHWGround *g, int designIdx, const float Mbody[16], const float vp[16])
 {
     GRHWSinkPull pull;
@@ -1458,7 +1459,29 @@ static float car_sink_pull(GRHWGround *g, int designIdx, const float Mbody[16], 
 
     float limit = GRHW_SINK_MAX_PULL / maxDepth;
     if (limit > GRHW_SINK_MAX_FRACTION) limit = GRHW_SINK_MAX_FRACTION;
-    return pull.pullFraction < limit ? pull.pullFraction : limit;
+    float physicsPull = pull.pullFraction < limit ? pull.pullFraction : limit;
+
+    /* The same car against the drawn ground triangles, which can lie above
+     * the physics ground inside a chunk (see drawn_ground_build): the bottom
+     * face of the hitbox as two triangles, and the four top corners (a car on
+     * its roof). Dips up to GRHW_SINK_MIN_DEPTH are left to the depth test, as
+     * above. Capped at GRHW_DRAWN_MAX_PULL like the shadow pieces; the larger
+     * of the two pulls is used. */
+    float drawnPull = 0.0f;
+    if (ground_eye(g, vp)) {
+        const GRHWDrawnGround *d = ground_drawn(g, vp);
+        drawnPull = drawn_need_triangle(d, hitbox[0], hitbox[1], hitbox[2], g->eye, GRHW_SINK_MIN_DEPTH);
+        float f = drawn_need_triangle(d, hitbox[0], hitbox[2], hitbox[3], g->eye, GRHW_SINK_MIN_DEPTH);
+        if (f > drawnPull) drawnPull = f;
+        for (int k = 4; k < 8; k++) {
+            f = drawn_need_point(d, hitbox[k], g->eye, GRHW_SINK_MIN_DEPTH);
+            if (f > drawnPull) drawnPull = f;
+        }
+        float drawnLimit = GRHW_DRAWN_MAX_PULL / maxDepth;
+        if (drawnLimit > GRHW_SINK_MAX_FRACTION) drawnLimit = GRHW_SINK_MAX_FRACTION;
+        if (drawnPull > drawnLimit) drawnPull = drawnLimit;
+    }
+    return physicsPull > drawnPull ? physicsPull : drawnPull;
 }
 
 /* Applies a pull to a finished car or shadow MVP. Scaling the object about
