@@ -1050,6 +1050,61 @@ static bool emit_track_chunk_surface(uint32_t uiChunkId,
     }
 }
 
+typedef struct
+{
+    uint32_t uiQuadCount;
+    float afVertices[ED_SURFACE_VERTEX_COUNT][3];
+    uint32_t uiRenderFlags;
+} tTrackSurfaceQuadCapture;
+
+static bool capture_track_surface_quad(
+    const GameRenderVertex aVertices[ED_SURFACE_VERTEX_COUNT],
+    const tEdSurfaceInfo *pInfo,
+    void *pUserData)
+{
+    tTrackSurfaceQuadCapture *pCapture = pUserData;
+
+    if (pCapture->uiQuadCount == 0) {
+        for (uint32_t i = 0; i < ED_SURFACE_VERTEX_COUNT; i++) {
+            pCapture->afVertices[i][0] = aVertices[i].x;
+            pCapture->afVertices[i][1] = aVertices[i].y;
+            pCapture->afVertices[i][2] = aVertices[i].z;
+        }
+        pCapture->uiRenderFlags = pInfo->uiRenderFlags;
+    }
+    pCapture->uiQuadCount++;
+    return true;
+}
+
+/*
+ * Read only. The world vertices of the one quad emit_track_chunk_surface
+ * hands the renderer for this chunk and surface class, in the same order, and
+ * its render flags after the texture toggles (the renderer draws nothing for a
+ * quad whose flags carry SURFACE_FLAG_SKIP_RENDER). It runs the emitter itself
+ * with a capturing callback, so the vertex choice cannot drift from what is
+ * drawn; nothing is drawn or stored. Returns false when the class emits no
+ * quad for the chunk, or more than one (the roof can emit three).
+ */
+bool drawtrk3_track_surface_quad(uint32_t uiChunkId,
+                                 uint16_t unSurfaceClass,
+                                 float afVertices[4][3],
+                                 uint32_t *puiRenderFlags)
+{
+    tTrackSurfaceQuadCapture Capture;
+
+    if (!afVertices)
+        return false;
+    memset(&Capture, 0, sizeof(Capture));
+    if (!emit_track_chunk_surface(uiChunkId, unSurfaceClass, true,
+                                  capture_track_surface_quad, &Capture)
+            || Capture.uiQuadCount != 1)
+        return false;
+    memcpy(afVertices, Capture.afVertices, sizeof(Capture.afVertices));
+    if (puiRenderFlags)
+        *puiRenderFlags = Capture.uiRenderFlags;
+    return true;
+}
+
 /* Shared by both canonical producers -- the full-track chunk walk and the
  * full-scenery object walk -- so they intern materials into the same table. */
 typedef struct
