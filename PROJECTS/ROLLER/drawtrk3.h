@@ -64,6 +64,13 @@ bool drawtrk3_emit_surface_to_renderer(
 bool drawtrk3_emit_full_track(tEdMaterialTable *pMaterials,
                               tEdEmitSurfaceFn pfnEmit,
                               void *pUserData);
+/* Read only: the four world vertices (in draw order) and render flags of the
+ * quad the track emitter draws for one chunk and surface class
+ * (ROLLER_ED_SURFACE_CLASS_*). False when the class draws no single quad. */
+bool drawtrk3_track_surface_quad(uint32_t uiChunkId,
+                                 uint16_t unSurfaceClass,
+                                 float afVertices[4][3],
+                                 uint32_t *puiRenderFlags);
 /*
  * E4A-S6. The scenery half of the canonical stream: every placed building and
  * advert panel, walked by building index with no camera, visible set, depth

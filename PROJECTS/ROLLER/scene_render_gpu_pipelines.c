@@ -155,6 +155,10 @@ static SDL_GPUGraphicsPipeline *make_scene_pipeline(SceneRendererGPU *r,
     pi.rasterizer_state.cull_mode   = (r->cullMode == 2) ? SDL_GPU_CULLMODE_BACK
                                     : (r->cullMode == 3) ? SDL_GPU_CULLMODE_FRONT
                                     : SDL_GPU_CULLMODE_NONE;
+    /* Clip at the near and far planes. SDL's default (false) clamps depth
+     * instead of clipping, so a triangle with a vertex behind the eye is not
+     * cut at the near plane. */
+    pi.rasterizer_state.enable_depth_clip = true;
     if (biasConst != 0.0f || biasSlope != 0.0f) {
         pi.rasterizer_state.enable_depth_bias          = true;
         pi.rasterizer_state.depth_bias_constant_factor = biasConst;

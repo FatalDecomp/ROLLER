@@ -30,7 +30,9 @@ class GpuCarSinkTests(unittest.TestCase):
     A car near a chunk joint dips under the next chunk's drawn road. The body is
     drawn whole by a per-car depth pull baked into its MVP (no pipeline change),
     the grounded shadow is split at the joint into at most two pieces, and every
-    car shadow draw is pulled toward the eye by a fixed world distance.
+    car shadow draw is pulled toward the eye: grounded pieces by the measured
+    need against the drawn ground (test_gpu_drawn_ground.py), the airborne
+    shadow by a fixed world distance.
     """
 
     def test_car_pipelines_keep_their_depth_tests(self) -> None:
@@ -61,17 +63,20 @@ class GpuCarSinkTests(unittest.TestCase):
         body = function_body(read(HARDWARE), "void game_render_hw_draw_car(")
         queues = [m.start() for m in re.finditer(r"scene_render_gpu_queue_car_shadow_draw\(", body)]
         pulls = [m.start() for m in re.finditer(r"apply_sink_pull\(shadowMvp,", body)]
-        self.assertEqual(len(queues), 2)  # grounded pieces loop, airborne
-        self.assertEqual(len(pulls), 2)
+        # grounded pieces loop, airborne on the ground in the chunk frame,
+        # airborne plane fallback
+        self.assertEqual(len(queues), 3)
+        self.assertEqual(len(pulls), 3)
         for pull, queue in zip(pulls, queues):
             self.assertLess(pull, queue)
             self.assertNotIn("scene_render_gpu_queue_car_shadow_draw(", body[pull:queue])
 
-    def test_shadow_pull_is_a_fixed_world_distance(self) -> None:
+    def test_airborne_shadow_pull_is_a_fixed_world_distance(self) -> None:
         text = read(HARDWARE)
-        self.assertEqual(len(re.findall(r"#define GRHW_SHADOW_PULL\s", text)), 1)
-        body = function_body(text, "static float shadow_pull_fraction(")
-        self.assertIn("GRHW_SHADOW_PULL / depth", body)
+        self.assertEqual(len(re.findall(r"#define GRHW_AIRBORNE_SHADOW_PULL\s", text)), 1)
+        self.assertNotIn("GRHW_SHADOW_PULL", text)
+        body = function_body(text, "static float airborne_shadow_pull_fraction(")
+        self.assertIn("GRHW_AIRBORNE_SHADOW_PULL / depth", body)
 
     def test_grounded_shadow_has_at_most_two_pieces(self) -> None:
         text = read(HARDWARE)
