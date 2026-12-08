@@ -1817,15 +1817,11 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
             }
 
             bool useSeparated = !havePointHeight && !(GroundColour[shadowChunk][2] < 2 || Car[carIdx].iControlType == 3);
-            float groundZ, sxA, syA;
+            float groundZ = 0.0f, sxA = 0.0f, syA = 0.0f;
 
             if (havePointHeight) {
-                /* Convert the local-frame height back to world Z the same
-                 * way the separated branch does (dot with the local "up"
-                 * axis's world-space representation), just sourced from the
-                 * regular chunk frame instead of the debanked one. */
-                groundZ = sd0->pointAy[2].fX*localX0 + sd0->pointAy[2].fY*localY0 + sd0->pointAy[2].fZ*pointHeight - p3z0;
-                sxA = 0.0f; syA = 0.0f;
+                /* The point (localX0, localY0, pointHeight) is used in the
+                 * chunk frame below. */
             } else if (useSeparated) {
                 tData tempData;
                 calculateseparatedcoordinatesystem(shadowChunk, &tempData);
@@ -1862,25 +1858,64 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
             static const float kToRad = (float)(2.0 * 3.14159265358979) / 16384.0f;
             float fx = cosf((float)pose->yaw * kToRad);
             float fy = sinf((float)pose->yaw * kToRad);
-            float Mshadow[16] = {0};
-            Mshadow[ 0]= fx;            Mshadow[ 1]= fy;
-            Mshadow[ 2]= sxA*fx + syA*fy;
-            Mshadow[ 4]=-fy;            Mshadow[ 5]= fx;
-            Mshadow[ 6]= sxA*(-fy) + syA*fx;
-            Mshadow[10]=1.0f;
-            Mshadow[12]=wx;             Mshadow[13]=wy;
-            Mshadow[14]=groundZ - fZLow;
-            Mshadow[15]=1.0f;
-
             float shadowMvp[16];
-            mat4_mul(shadowMvp, vp, Mshadow);
-            /* Fixed world pull at the shadow's ground point under the car
-             * (the quad's model Z is fZLow); see GRHW_AIRBORNE_SHADOW_PULL. */
-            float airCentre[3] = { wx, wy, groundZ };
-            apply_sink_pull(shadowMvp, airborne_shadow_pull_fraction(vp, airCentre));
-            scene_render_gpu_queue_car_shadow_draw(scene,
-                vertBuf, mesh->indexBuf, mesh->atlas,
-                mesh->bodyIndexCount, GRHW_SHADOW_QUAD_INDICES, shadowMvp);
+            if (havePointHeight) {
+                /* SW lowers each shadow corner along the chunk's own Z axis
+                 * onto the ground and draws it there (car.c 1386-1394, then
+                 * 1436-1450), so its shadow lies in the chunk's XY plane
+                 * around the car's projection (localX0, localY0) onto the
+                 * ground. A world-horizontal quad at the car's own world X
+                 * and Y is the same only when the chunk's Z axis is vertical.
+                 * In a rolled chunk (a corkscrew) it sits beside or at the car
+                 * instead: at a roll of 90 deg at the car's own height, so it
+                 * falls with a car that drops off the road. The quad is built
+                 * in the chunk frame instead: the yaw-only footprint around
+                 * the projection, at the one measured height (SW measures each
+                 * corner), mapped to world space by the chunk transform. */
+                float fwdWorld[3] = { fx, fy, 0.0f }, fwdLocal[3];
+                world_to_chunk(shadowChunk, fwdWorld, false, fwdLocal);
+                float fwdLen = sqrtf(fwdLocal[0] * fwdLocal[0] + fwdLocal[1] * fwdLocal[1]);
+                float lfx = 1.0f, lfy = 0.0f;  /* heading along the chunk's Z axis: use the chunk's X */
+                if (fwdLen > 1e-3f) { lfx = fwdLocal[0] / fwdLen; lfy = fwdLocal[1] / fwdLen; }
+                float footX[4], footY[4], corners[4][3];
+                car_shadow_footprint(designIdx, footX, footY);
+                for (int k = 0; k < 4; k++) {
+                    corners[k][0] = localX0 + lfx * footX[k] - lfy * footY[k];
+                    corners[k][1] = localY0 + lfy * footX[k] + lfx * footY[k];
+                    corners[k][2] = pointHeight;
+                }
+                float Mlocal[16], Mchunk[16], Mworld[16];
+                shadow_corner_matrix(Mlocal, corners);
+                chunk_model_matrix(Mchunk, sd0);
+                mat4_mul(Mworld, Mchunk, Mlocal);
+                mat4_mul(shadowMvp, vp, Mworld);
+                float centreLocal[3] = { localX0, localY0, pointHeight }, airCentre[3];
+                chunk_to_world(shadowChunk, centreLocal, true, airCentre);
+                apply_sink_pull(shadowMvp, airborne_shadow_pull_fraction(vp, airCentre));
+                scene_render_gpu_queue_car_shadow_draw(scene,
+                    vertBuf, mesh->indexBuf, mesh->atlas,
+                    mesh->bodyIndexCount + GRHW_SHADOW_QUAD_INDICES,
+                    GRHW_SHADOW_QUAD_INDICES, shadowMvp);
+            } else {
+                float Mshadow[16] = {0};
+                Mshadow[ 0]= fx;            Mshadow[ 1]= fy;
+                Mshadow[ 2]= sxA*fx + syA*fy;
+                Mshadow[ 4]=-fy;            Mshadow[ 5]= fx;
+                Mshadow[ 6]= sxA*(-fy) + syA*fx;
+                Mshadow[10]=1.0f;
+                Mshadow[12]=wx;             Mshadow[13]=wy;
+                Mshadow[14]=groundZ - fZLow;
+                Mshadow[15]=1.0f;
+
+                mat4_mul(shadowMvp, vp, Mshadow);
+                /* Fixed world pull at the shadow's ground point under the car
+                 * (the quad's model Z is fZLow); see GRHW_AIRBORNE_SHADOW_PULL. */
+                float airCentre[3] = { wx, wy, groundZ };
+                apply_sink_pull(shadowMvp, airborne_shadow_pull_fraction(vp, airCentre));
+                scene_render_gpu_queue_car_shadow_draw(scene,
+                    vertBuf, mesh->indexBuf, mesh->atlas,
+                    mesh->bodyIndexCount, GRHW_SHADOW_QUAD_INDICES, shadowMvp);
+            }
         }
     }
 }

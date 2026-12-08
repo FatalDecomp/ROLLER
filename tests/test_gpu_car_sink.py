@@ -63,8 +63,10 @@ class GpuCarSinkTests(unittest.TestCase):
         body = function_body(read(HARDWARE), "void game_render_hw_draw_car(")
         queues = [m.start() for m in re.finditer(r"scene_render_gpu_queue_car_shadow_draw\(", body)]
         pulls = [m.start() for m in re.finditer(r"apply_sink_pull\(shadowMvp,", body)]
-        self.assertEqual(len(queues), 2)  # grounded pieces loop, airborne
-        self.assertEqual(len(pulls), 2)
+        # grounded pieces loop, airborne on the ground in the chunk frame,
+        # airborne plane fallback
+        self.assertEqual(len(queues), 3)
+        self.assertEqual(len(pulls), 3)
         for pull, queue in zip(pulls, queues):
             self.assertLess(pull, queue)
             self.assertNotIn("scene_render_gpu_queue_car_shadow_draw(", body[pull:queue])
