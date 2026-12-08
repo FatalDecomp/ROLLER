@@ -1689,12 +1689,18 @@ static void DrawSceneFolder(DebugOverlay *pOverlay, bool bGPU) {
     }
   }
 
-  { char buf[20]; snprintf(buf, sizeof(buf), "Mirror FOV %.2f", g_fMirrorFov);
+  /* Rear mirror and team-mate inset: 1.0 is SW's view; larger values widen
+   * both axes together. The top edge stays at SW's angle, so below 1.0 the
+   * rear mirror would show less below its horizon (nothing under about
+   * 0.84); 1.0 is the lower end. */
+  { char buf[24]; snprintf(buf, sizeof(buf), "Mirror FOV %.1f%s", g_fMirrorViewScale,
+                         g_fMirrorViewScale < MIRROR_VIEW_SCALE_MIN + MIRROR_VIEW_SCALE_STEP * 0.5f ? " (SW)" : "");
     nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
     nk_label(pCtx, buf, NK_TEXT_LEFT);
-    float fNewMirrorFov = nk_slide_float(pCtx, 0.25f, g_fMirrorFov, 3.0f, 0.05f);
-    if (fNewMirrorFov != g_fMirrorFov) {
-      g_fMirrorFov = fNewMirrorFov;
+    float fNewMirrorScale = nk_slide_float(pCtx, MIRROR_VIEW_SCALE_MIN, g_fMirrorViewScale,
+                                           MIRROR_VIEW_SCALE_MAX, MIRROR_VIEW_SCALE_STEP);
+    if (fNewMirrorScale != g_fMirrorViewScale) {
+      g_fMirrorViewScale = fNewMirrorScale;
       InputSaveConfig();
     }
   }
@@ -1949,7 +1955,7 @@ static void ResetGraphicsSettings(void) {
   g_fFogStart       = 0.0f;  g_fFogDensity     = 0.0f;
   g_uFogColor       = 0xB3BFCCu;
   g_fFovMultiplier  = 1.0f;  g_fVigStrength    = 0.0f;
-  g_fMirrorFov      = 0.75f;
+  g_fMirrorViewScale = 1.0f;
   g_fBrightness     = 0.0f;  g_fContrast       = 1.0f;
   g_fGamma          = 1.0f;  g_fSaturation     = 1.0f;
   g_iFpsDisplay     = 0;     g_bWireframe      = false;  g_iCullMode = 0;

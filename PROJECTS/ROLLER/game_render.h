@@ -84,7 +84,10 @@ bool game_render_end_frame_software_readback(
     uint32_t uiRGBAWidth,
     uint32_t uiRGBAHeight);
 
-// Mirror pass (rearview / side view): in GPU mode, the scene calls made
+// Inset view pass, used by 3d.c for two views: Play_View 2 (in-car view with
+// the rear-view mirror: the own car's backward camera at half scr_size,
+// copied left-right flipped) and Play_View 1 (the team-mate's chase camera at
+// quarter scr_size, straight copy). In GPU mode, the scene calls made
 // between begin/end (with a secondary camera already set via
 // game_render_set_camera/set_projection) render natively on the GPU into a
 // small offscreen target instead of falling back to SW. end_mirror_pass
@@ -92,20 +95,18 @@ bool game_render_end_frame_software_readback(
 // composite_mirror_pass afterward (once the real on-screen destination rect
 // is known -- SW globals winw/winh/xbase are typically restored to their
 // full-window values by then) to blit it onto the current frame.
-// scrSizeRatio: the same fraction 3d.c just divided scr_size by for the
-// mirror window (e.g. 0.25 for the 1/4-size rearview mirror, 0.5 for the
-// 1/2-size side mirror). The GPU's FOV/aspect math is coupled to the current
-// viewport size, so the mirror's queued geometry needs that same reference
-// scaled down by this ratio, or its effective FOV comes out wrong -- SW just
-// draws the same FOV into a smaller pixel buffer, but GPU normalizes FOV by
-// viewport size, so leaving the viewport unset (i.e. sized for the main
-// window) makes the mirror's picture significantly narrower/zoomed-in than
-// intended. Restored to the default (main-window) viewport in end_mirror_pass.
-// texW/texH: desired offscreen render-target pixel size.
+// begin_mirror_pass must run after 3d.c has set winw/winh/scr_size/xbase for
+// the inset: the GPU logical viewport is set to winw x winh times
+// g_fMirrorViewScale (1.0 = SW's view) and the FOV multiplier to 1 for the
+// pass. scrSizeRatio (the fraction 3d.c divided scr_size by) is not used;
+// winw/winh already carry it. end_mirror_pass restores the default viewport
+// and the previous FOV multiplier.
+// texW/texH: desired offscreen render-target pixel size (3d.c passes 4 times
+// the inset window, the same aspect as winw x winh).
 // screenX/Y/W/H: on-screen destination rect in the same logical pixel space
-// as winw/winh. flipH: true for a true left-right mirror image (rearview);
-// false for the side-view mirror. borderColorIdx: palette index for the
-// thin border drawn around the picture.
+// as winw/winh. flipH: true for the rear-view mirror (Play_View 2), false
+// for the team-mate inset (Play_View 1). borderColorIdx: palette index for
+// the thin border drawn around the picture.
 // In SW mode these are all no-ops (the existing SW mirbuf path is used).
 void game_render_begin_mirror_pass(GameRenderer *renderer, float scrSizeRatio);
 void game_render_end_mirror_pass(GameRenderer *renderer, int texW, int texH);
@@ -165,11 +166,10 @@ void game_render_flush_player_view(GameRenderer *renderer, int slot,
                                    int screenW, int screenH);
 
 // Call once before both players' draw_road() calls and once after both
-// flush_player_view calls. Scales the GPU viewport the same way
-// begin/end_mirror_pass do (see that comment): 2-player mode halves scr_size
-// relative to single-player's default, so the FOV needs the same 640x400
-// baseline scaled by that same ratio while queuing each player's draws,
-// restored to the default afterward.
+// flush_player_view calls. Sets the GPU viewport for the 2-player views
+// (see game_render_begin_2p_pass): 2-player mode halves scr_size relative to
+// single-player's default, so the FOV needs a matching viewport while
+// queuing each player's draws, restored to the default afterward.
 void game_render_begin_2p_pass(GameRenderer *renderer);
 void game_render_end_2p_pass(GameRenderer *renderer);
 

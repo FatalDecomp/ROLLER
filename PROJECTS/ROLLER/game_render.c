@@ -8,7 +8,7 @@
 #include "drawtrk3.h"
 #include "sound.h"
 #include "car.h"
-#include "roller.h"    /* g_fMirrorFov */
+#include "roller.h"    /* g_fMirrorViewScale */
 #include "menu_render.h"
 
 #include <stdlib.h>
@@ -28,6 +28,7 @@ struct GameRenderer {
     GameRendererHardware *hw;
     int hudW, hudH;
     bool mirrorPass;    /* true between begin/end_mirror_pass */
+    float mirrorSavedFovMultiplier; /* GPU FOV multiplier to put back in end_mirror_pass */
     SDL_GPUTexture *pendingMirrorTex; /* set by end_mirror_pass, consumed by composite_mirror_pass */
     SDL_GPUTexture *pendingCinemaTex; /* set by end_cinema_pass, consumed by composite_cinema_view --
                                        * see game_render_begin_cinema_pass. Safe to share secondary-view
@@ -319,6 +320,8 @@ bool game_render_end_frame_software_readback(
 
 #if !defined(IS_WASM)
 void game_render_begin_mirror_pass(GameRenderer *renderer, float scrSizeRatio) {
+    /* Not needed: winw/winh below already hold the window 3d.c sized with it. */
+    (void)scrSizeRatio;
     if (!renderer || renderer->mode != GAME_RENDER_GPU) return;
     renderer->mirrorPass = true;
     if (renderer->gpu) {
@@ -326,32 +329,48 @@ void game_render_begin_mirror_pass(GameRenderer *renderer, float scrSizeRatio) {
          * queues anything (including real smoke/particles) -- see
          * scene_render_gpu_secondary_view_will_queue's comment. */
         scene_render_gpu_secondary_view_will_queue(renderer->gpu);
-        /* See header comment: build_mvp's FOV/aspect is normalized by the
-         * current GPU viewport size (defaults to 640x400 when never set,
-         * which is the case throughout normal gameplay). The mirror's
-         * queued draws need that same baseline scaled down by the same
-         * fraction scr_size was just divided by. g_fMirrorFov is a user
-         * debug-overlay tuning knob on top of that: since a LARGER viewport
-         * value here means smaller per-pixel FOV (more of the world fits in
-         * the same NDC range), increasing g_fMirrorFov widens the mirror's
-         * effective FOV (more zoomed out); lowering it narrows/zooms in. */
-        int vpW = (int)(640.0f * scrSizeRatio * g_fMirrorFov + 0.5f);
-        int vpH = (int)(400.0f * scrSizeRatio * g_fMirrorFov + 0.5f);
+        /* SW projects this view into the winw x winh window that 3d.c has
+         * just set (rear mirror: 320x100 in SVGA, team-mate inset: 320x100
+         * with xbase 319) with sx = (VIEWDIST*X/Z + xbase)*scr_size/64.
+         * build_mvp gives the same angles per pixel when the logical
+         * viewport is that window and the FOV multiplier is 1, and the
+         * offscreen target (winw*4 x winh*4, see 3d.c) then has the same
+         * aspect, so the crop, horizon row and aspect equal SW's. The SW
+         * pixel parts of this pass (sky/ground split, screen-space
+         * particles, name-tag culling) use winw/winh as well and line up.
+         * g_fMirrorViewScale (1.0 = SW) scales both viewport sides by the
+         * same factor: a wider view with SW's aspect. The top edge stays at
+         * SW's angle (build_mvp keeps the horizon ss*(199-centerY) viewport
+         * rows below the top edge), so the added view is at the sides and
+         * below. Above 1.0 the SW pixel parts keep SW's 1.0 placement
+         * while the geometry widens. */
+        float fScale = g_fMirrorViewScale;
+        if (!(fScale >= MIRROR_VIEW_SCALE_MIN)) fScale = MIRROR_VIEW_SCALE_MIN;
+        if (fScale > MIRROR_VIEW_SCALE_MAX) fScale = MIRROR_VIEW_SCALE_MAX;
+        int vpW = (int)((float)winw * fScale + 0.5f);
+        int vpH = (int)((float)winh * fScale + 0.5f);
         if (vpW < 1) vpW = 1;
         if (vpH < 1) vpH = 1;
         scene_render_gpu_set_viewport(renderer->gpu, 0, 0, vpW, vpH);
+        /* SW has no FOV multiplier; the main view's own one is put back in
+         * end_mirror_pass after the flush. */
+        renderer->mirrorSavedFovMultiplier = scene_render_gpu_get_fov_multiplier(renderer->gpu);
+        scene_render_gpu_set_fov_multiplier(renderer->gpu, 1.0f);
     }
 }
 
 void game_render_end_mirror_pass(GameRenderer *renderer, int texW, int texH) {
     if (!renderer) return;
+    bool bWasMirrorPass = renderer->mirrorPass;
     renderer->mirrorPass = false;
     renderer->pendingMirrorTex = NULL;
     if (renderer->mode == GAME_RENDER_GPU && renderer->gpu) {
         renderer->pendingMirrorTex = scene_render_gpu_flush_secondary_view(renderer->gpu, 0, texW, texH);
-        /* Restore the default (main-window) viewport for the main scene's
-         * own queued draws that follow. */
+        /* Restore the default (main-window) viewport and the main view's
+         * FOV multiplier for the main scene's own queued draws that follow. */
         scene_render_gpu_set_viewport(renderer->gpu, 0, 0, 0, 0);
+        if (bWasMirrorPass)
+            scene_render_gpu_set_fov_multiplier(renderer->gpu, renderer->mirrorSavedFovMultiplier);
     }
 }
 
@@ -562,10 +581,9 @@ void game_render_flush_player_view(GameRenderer *renderer, int slot,
 
 void game_render_begin_2p_pass(GameRenderer *renderer) {
     if (!renderer || renderer->mode != GAME_RENDER_GPU || !renderer->gpu) return;
-    /* Unlike the mirror (where winw AND winh shrink together, preserving
-     * aspect -- see game_render_begin_mirror_pass), 2-player mode keeps winw
-     * at the FULL window width (XMAX) and only halves winh. scr_size is also
-     * halved (128->64 SVGA, 64->32 non-SVGA).
+    /* 2-player mode keeps winw at the FULL window width (XMAX) and only
+     * halves winh (3d.c: YMAX/2 - 2, so 198 in SVGA against the 200 used
+     * below). scr_size is also halved (128->64 SVGA, 64->32 non-SVGA).
      *
      * build_mvp's fovX/fovY = 2*fovScale*ss/vpW(or H), where ss tracks the
      * (already-halved) scr_size. Deriving the vpW/vpH that make this match
