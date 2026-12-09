@@ -544,14 +544,24 @@ typedef struct {
     float fLeftEdge, fRightEdge;
 } GRHWGroundRule;
 
+/* getbankz() divides by zero for a point beyond the chunk's last ground point,
+ * as the original game does, and then returns an infinity or NaN. Carried into
+ * another chunk's height query that reaches an (int) conversion of NaN. A
+ * result that is not finite is replaced by fallback. */
+static float hw_bank_height(float y, int chunk, tData *data, float fallback)
+{
+    float h = (float)getbankz(y, chunk, data);
+    return isfinite(h) ? h : fallback;
+}
+
 static float ground_rule_height(const GRHWGroundRule *g, float x, float y)
 {
     if (g->tunnel)
         return (float)getroadz(x, y, g->chunk);
     if (g->kind == GRHW_GROUND_BANK)
-        return (float)getbankz(y, g->chunk, NULL);
+        return hw_bank_height(y, g->chunk, NULL, (float)getroadz(x, y, g->chunk));
     if (g->kind == GRHW_GROUND_FLOOR && (y > g->fLeftEdge || y < g->fRightEdge))
-        return (float)getbankz(y, g->chunk, NULL);
+        return hw_bank_height(y, g->chunk, NULL, (float)getroadz(x, y, g->chunk));
     return (float)getgroundz(x, y, g->chunk);
 }
 
@@ -1629,7 +1639,8 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
                 if (tunnel)
                     pointHeight = (float)getroadz(localX0, localY0, shadowChunk);
                 else if (outsideShoulder)
-                    pointHeight = (float)getbankz(localY0, shadowChunk, NULL);
+                    pointHeight = hw_bank_height(localY0, shadowChunk, NULL,
+                                                 (float)getroadz(localX0, localY0, shadowChunk));
                 else
                     pointHeight = (float)getgroundz(localX0, localY0, shadowChunk);
                 havePointHeight = true;
@@ -1671,7 +1682,8 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
                 float p3x = sd->pointAy[3].fX, p3y = sd->pointAy[3].fY, p3z = sd->pointAy[3].fZ;
                 float lx = sd->pointAy[0].fX*(wx+p3x) + sd->pointAy[1].fX*(wy+p3y) + sd->pointAy[2].fX*(wz+p3z);
                 float ly = sd->pointAy[0].fY*(wx+p3x) + sd->pointAy[1].fY*(wy+p3y) + sd->pointAy[2].fY*(wz+p3z);
-                float lz = (float)getbankz(ly, shadowChunk, &tempData);
+                /* The separated frame is flattened, so 0 is its road height. */
+                float lz = hw_bank_height(ly, shadowChunk, &tempData, 0.0f);
                 groundZ = sd->pointAy[2].fX*lx + sd->pointAy[2].fY*ly + sd->pointAy[2].fZ*lz - p3z;
                 /* pointAy[2] is forced to (0,0,1) by calculateseparatedcoordinatesystem,
                  * so this plane has no XY tilt and the skew below is always zero. */
