@@ -120,6 +120,7 @@ set(ROLLER_GAME_NATIVE_SOURCES
     PROJECTS/ROLLER/menu_render_gpu.c
     PROJECTS/ROLLER/crt_filter.c
     PROJECTS/ROLLER/game_render_hardware.c
+    PROJECTS/ROLLER/car_mesh_gpu.c
     PROJECTS/ROLLER/scene_render_gpu.c
     PROJECTS/ROLLER/scene_render_gpu_pipelines.c
     PROJECTS/ROLLER/scene_render_gpu_debug.c
