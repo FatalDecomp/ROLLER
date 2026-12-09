@@ -307,6 +307,20 @@ void menu_render_sw_draw_car_preview(MenuRendererSoftware *sw, float angle,
     DrawCar(sw->scene, sw->loadedCarIdx, distance, (int)angle, 0);
 }
 
+/* The same calls the winner screen makes on its own SW path (func3.c
+ * WinnerScreenUpdate): target scrbuf, the given viewport, DrawCar. */
+void menu_render_sw_draw_car_scene(MenuRendererSoftware *sw,
+                                   const MenuRenderCarScene *scene) {
+    if (!sw || !scene) return;
+    if (sw->loadedCarIdx != scene->carDesign) return;
+    if (!CarDesigns[sw->loadedCarIdx].pCoords) return;
+    scene_render_set_target(sw->scene, scrbuf, winw, winw, winh);
+    scene_render_set_viewport(sw->scene, scene->viewportX, scene->viewportY,
+                              scene->viewportW, scene->viewportH);
+    DrawCar(sw->scene, scene->carDesign, scene->distance, scene->angle,
+            (char)scene->bodyVariant);
+}
+
 // ---------------------------------------------------------------------------
 // 3D mesh previews -- track
 // ---------------------------------------------------------------------------

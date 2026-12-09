@@ -59,10 +59,13 @@ void menu_render_gpu_scaled_text(MenuRendererGPU *renderer, int fontSlot,
 
 // 3D mesh previews
 void menu_render_gpu_load_car_mesh(MenuRendererGPU *renderer, int carIdx, const tColor *palette);
+void menu_render_gpu_load_car_mesh_variant(MenuRendererGPU *renderer, int carIdx,
+                                           int bodyVariant, const tColor *palette);
 void menu_render_gpu_free_car_mesh(MenuRendererGPU *renderer);
 void menu_render_gpu_draw_car_preview(MenuRendererGPU *renderer, float angle, float distance,
                                   int carYaw,
                                   int destX, int destY, int destW, int destH);
+void menu_render_gpu_draw_car_scene(MenuRendererGPU *renderer, const MenuRenderCarScene *scene);
 
 void menu_render_gpu_load_track_mesh(MenuRendererGPU *renderer, const tColor *palette);
 void menu_render_gpu_free_track_mesh(MenuRendererGPU *renderer);

@@ -66,8 +66,31 @@ void menu_render_scaled_text(MenuRenderer *renderer, int fontSlot,
                              int clipLeft, int clipRight,
                              const tColor *palette);
 
+// 1 when the next frame draws with the GPU menu renderer (hardware mode
+// selected and the GPU menu renderer exists or can be created), else 0.
+int menu_render_uses_gpu(MenuRenderer *renderer);
+
 // 3D mesh previews
 void menu_render_load_car_mesh(MenuRenderer *renderer, int carIdx, const tColor *palette);
+// Same, with the body variant func3.c DrawCar takes as byAnimFrame & 1
+// (team-mate livery). Wheel animation stays at frame 0, as in DrawCar.
+void menu_render_load_car_mesh_variant(MenuRenderer *renderer, int carIdx,
+                                       int bodyVariant, const tColor *palette);
+
+// A car drawn where and how func3.c DrawCar draws it: the camera orbits the
+// origin at `distance` with elevation `angle` (TRIG units), the pose is
+// Car[0]'s, the projection is SW's (VIEWDIST, xbase, ybase, scr_size) inside
+// the SW scene viewport. The GPU path does not round to SW's whole pixels.
+// Used by the winner screen.
+typedef struct {
+    int   carDesign;   // CarDesigns index; must be loaded with load_car_mesh_variant
+    int   bodyVariant; // DrawCar byAnimFrame & 1
+    float distance;    // DrawCar fDistance
+    int   angle;       // DrawCar iAngle
+    int   viewportX, viewportY, viewportW, viewportH; // SW scene viewport, 640x400 space
+} MenuRenderCarScene;
+void menu_render_draw_car_scene(MenuRenderer *renderer, const MenuRenderCarScene *scene);
+
 void menu_render_free_car_mesh(MenuRenderer *renderer);
 void menu_render_draw_car_preview(MenuRenderer *renderer, float angle, float distance,
                                   int carYaw,

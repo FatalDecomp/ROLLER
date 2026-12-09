@@ -38,10 +38,13 @@ class MenuCarMeshTests(unittest.TestCase):
 
     def test_menu_builds_the_body_with_the_shared_builder(self) -> None:
         body = code_of(function_body(read("menu_render_gpu.c"),
-                                     "void menu_render_gpu_load_car_mesh("))
+                                     "void menu_render_gpu_load_car_mesh_variant("))
         self.assertIn("BuildCarTextureAtlas(r, carIdx, pal,", body)
         self.assertIn("car_mesh_gpu_atlas(atlas != NULL, numTiles, atlasH)", body)
-        self.assertIn("car_mesh_gpu_build_body(carIdx, 0, 0, pal, wantAdvanced, &atlasInfo,", body)
+        self.assertIn("car_mesh_gpu_build_body(carIdx, 0, bodyVariant, pal, wantAdvanced, &atlasInfo,", body)
+        # The car select preview passes body variant 0.
+        plain = function_body(read("menu_render_gpu.c"), "void menu_render_gpu_load_car_mesh(")
+        self.assertIn("menu_render_gpu_load_car_mesh_variant(r, carIdx, 0, pal);", plain)
         self.assertIn("mv->color[3] = 0.5f;", body)  # own shadow quad
 
     def test_menu_has_no_copy_of_the_polygon_loops(self) -> None:
