@@ -37,14 +37,14 @@ class CarBackTwinUvTests(unittest.TestCase):
     """
 
     def test_front_corners_match_the_software_corners(self) -> None:
-        body = function_body(read("game_render_hardware.c"), "static bool build_car_mesh(")
+        body = function_body(read("car_mesh_gpu.c"), "bool car_mesh_gpu_build_body(")
         self.assertEqual(uv_table(body, "uvs"), [("u1", "v0"), ("u0", "v0"), ("u0", "v1"), ("u1", "v1")])
         corners = function_body(read("editor_surface.c"), "bool ed_surface_compute_render_uvs(")
         self.assertIn("aiUCorner[ED_SURFACE_VERTEX_COUNT] = { 1, 0, 0, 1 };", corners)
         self.assertIn("aiVCorner[ED_SURFACE_VERTEX_COUNT] = { 0, 0, 1, 1 };", corners)
 
     def test_back_quad_vertices_keep_their_front_corners(self) -> None:
-        body = function_body(read("game_render_hardware.c"), "static bool build_car_mesh(")
+        body = function_body(read("car_mesh_gpu.c"), "bool car_mesh_gpu_build_body(")
         self.assertIn("uint8 vi = pols[p].verts[3 - v];", body)
         front = uv_table(body, "uvs")
         back = uv_table(body, "uvsBack")

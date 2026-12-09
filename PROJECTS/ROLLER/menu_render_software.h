@@ -4,6 +4,7 @@
 #include <SDL3/SDL.h>
 #include "types.h"
 #include "func3.h"
+#include "menu_render.h" /* MenuRenderCarScene */
 
 typedef struct MenuRendererSoftware MenuRendererSoftware;
 
@@ -56,6 +57,8 @@ void menu_render_sw_draw_car_preview(MenuRendererSoftware *sw, float angle,
                                      float distance, int carYaw,
                                      int destX, int destY,
                                      int destW, int destH);
+void menu_render_sw_draw_car_scene(MenuRendererSoftware *sw,
+                                   const MenuRenderCarScene *scene);
 
 void menu_render_sw_load_track_mesh(MenuRendererSoftware *sw,
                                     const tColor *palette);

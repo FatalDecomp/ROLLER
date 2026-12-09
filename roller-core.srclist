@@ -50,6 +50,7 @@ KEEP|PROJECTS/ROLLER/scene_render_gpu_passes.c
 KEEP|PROJECTS/ROLLER/scene_render_software.c
 KEEP|PROJECTS/ROLLER/game_render.c
 KEEP|PROJECTS/ROLLER/game_render_hardware.c
+KEEP|PROJECTS/ROLLER/car_mesh_gpu.c
 KEEP|PROJECTS/ROLLER/game_render_software.c
 KEEP|PROJECTS/ROLLER/drawtrk3.c
 KEEP|PROJECTS/ROLLER/crt_filter.c

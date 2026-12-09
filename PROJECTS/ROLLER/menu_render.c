@@ -168,13 +168,10 @@ int menu_render_load_blocks(MenuRenderer *renderer, int slot,
     return 0;
 }
 
-void menu_render_begin_frame(MenuRenderer *renderer) {
-    if (!renderer) return;
-#if defined(IS_WASM)
-    renderer->mode = MENU_RENDER_SOFTWARE;
-    renderer->pendingMode = MENU_RENDER_SOFTWARE;
-    menu_render_sw_begin_frame(renderer->sw);
-#else
+#if !defined(IS_WASM)
+/* Creates the GPU menu renderer when GPU mode is pending and it does not exist
+ * yet; falls back to software mode when that fails. */
+static void menu_render_ensure_pending_gpu(MenuRenderer *renderer) {
     if (renderer->pendingMode == MENU_RENDER_GPU && !renderer->gpu) {
 #if !defined(ROLLER_EDITOR_CORE)
         if (ROLLEREnsureGPUDevice()) {
@@ -185,6 +182,27 @@ void menu_render_begin_frame(MenuRenderer *renderer) {
         if (!renderer->gpu)
             renderer->pendingMode = MENU_RENDER_SOFTWARE;
     }
+}
+#endif
+
+int menu_render_uses_gpu(MenuRenderer *renderer) {
+    if (!renderer) return 0;
+#if defined(IS_WASM)
+    return 0;
+#else
+    menu_render_ensure_pending_gpu(renderer);
+    return renderer->pendingMode == MENU_RENDER_GPU && renderer->gpu != NULL;
+#endif
+}
+
+void menu_render_begin_frame(MenuRenderer *renderer) {
+    if (!renderer) return;
+#if defined(IS_WASM)
+    renderer->mode = MENU_RENDER_SOFTWARE;
+    renderer->pendingMode = MENU_RENDER_SOFTWARE;
+    menu_render_sw_begin_frame(renderer->sw);
+#else
+    menu_render_ensure_pending_gpu(renderer);
 
     if (renderer->pendingMode == MENU_RENDER_GPU)
         menu_render_upload_dirty_gpu_blocks(renderer);
@@ -346,12 +364,30 @@ void menu_render_scaled_text(MenuRenderer *renderer, int fontSlot,
 
 void menu_render_load_car_mesh(MenuRenderer *renderer, int carIdx,
                                const tColor *palette) {
+    menu_render_load_car_mesh_variant(renderer, carIdx, 0, palette);
+}
+
+void menu_render_load_car_mesh_variant(MenuRenderer *renderer, int carIdx,
+                                       int bodyVariant, const tColor *palette) {
     if (!renderer) return;
 #if !defined(IS_WASM)
     if (menu_render_wants_gpu_assets(renderer))
-        menu_render_gpu_load_car_mesh(renderer->gpu, carIdx, palette);
+        menu_render_gpu_load_car_mesh_variant(renderer->gpu, carIdx, bodyVariant, palette);
+#else
+    (void)bodyVariant;
 #endif
+    // SW DrawCar applies the body variant at draw time.
     menu_render_sw_load_car_mesh(renderer->sw, carIdx, palette);
+}
+
+void menu_render_draw_car_scene(MenuRenderer *renderer, const MenuRenderCarScene *scene) {
+    if (!renderer || !scene) return;
+#if !defined(IS_WASM)
+    if (renderer->mode == MENU_RENDER_GPU && renderer->gpu)
+        menu_render_gpu_draw_car_scene(renderer->gpu, scene);
+    else
+#endif
+        menu_render_sw_draw_car_scene(renderer->sw, scene);
 }
 
 void menu_render_free_car_mesh(MenuRenderer *renderer) {

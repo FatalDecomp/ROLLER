@@ -15,6 +15,7 @@
 #include "control.h"     /* getgroundz(), getroadz(), calculateseparatedcoordinatesystem() — real terrain queries, chunk-local coords */
 #include "function.h"    /* getbankz() */
 #include "loadtrak.h"    /* TrackInfo[], tTrackInfo — shoulder widths, surface types, roof height */
+#include "car_mesh_gpu.h" /* car_mesh_gpu_build_body(), CarMeshGpuVertex */
 
 #include <SDL3/SDL.h>
 #include <stdlib.h>
@@ -39,14 +40,10 @@ static inline int hw_d2i(double d) {
 #define GRHW_SHADOW_QUAD_INDICES     6
 
 /* --------------------------------------------------------------------------
- * Vertex layout matching SceneGPUMeshVertex in menu_render_gpu.c (same
- * shaders used for car pipeline in scene_render_gpu.c).
+ * Vertex layout of the shared car mesh (car_mesh_gpu.h), the same as
+ * SceneGPUMeshVertex used by the car pipeline in scene_render_gpu.c.
  * -------------------------------------------------------------------------- */
-typedef struct {
-    float position[3];
-    float uv[2];
-    float color[4];
-} GRHWMeshVertex;
+typedef CarMeshGpuVertex GRHWMeshVertex;
 
 /* --------------------------------------------------------------------------
  * Per-car mesh cache entry
@@ -246,22 +243,6 @@ static SDL_GPUTexture *build_car_atlas(SDL_GPUDevice *dev, int carIdx,
     return tex;
 }
 
-/* Resolve animated polygon texture for a given animation frame.
- * Wheel-animation entries have animIdx 0-3 and advance with anim_frame.
- * Body-variant entries (animIdx >= 4) use bodyVariant = carIdx & 1, matching
- * SW's iAnimationOffset / 4 = carIdx & 1 scheme (car.c:1881). */
-static uint32 resolve_car_tex(uint32 rawTex, tAnimation *pAnms, int animFrame, int bodyVariant)
-{
-    if ((rawTex & CAR_FLAG_ANMS_LOOKUP) && pAnms) {
-        uint8 animIdx = (uint8)rawTex;
-        tAnimation *anim = &pAnms[animIdx];
-        int f = (animIdx < 4) ? animFrame : bodyVariant;
-        if (anim->uiCount > 0 && f >= (int)anim->uiCount) f = 0;
-        return anim->framesAy[f];
-    }
-    return rawTex;
-}
-
 /* Shadow footprint in car space: same X extents as the hitbox but narrower in
  * Y to match the SW renderer, which uses carpoint corners narrowed by 50 units
  * on each side (car.c:1149-1152, design index <= 7 only).
@@ -286,8 +267,7 @@ static bool build_car_mesh(SDL_GPUDevice *dev, int carIdx,
 {
     int numTiles = 0, atlasH = 0;
     out->atlas = build_car_atlas(dev, carIdx, pal, &numTiles, &atlasH);
-    bool hasAtlas = (out->atlas != NULL && numTiles > 0);
-    float fAtlasH = hasAtlas ? (float)atlasH : 1.0f;
+    CarMeshGpuAtlas atlasInfo = car_mesh_gpu_atlas(out->atlas != NULL, numTiles, atlasH);
 
     int designIdx = (carIdx >= 0 && carIdx < 16) ? (int)Car[carIdx].byCarDesignIdx : 0;
     if (designIdx < 0 || designIdx > CAR_DESIGN_DEATH) designIdx = 0;
@@ -296,185 +276,37 @@ static bool build_car_mesh(SDL_GPUDevice *dev, int carIdx,
         uint8 white[4] = {255, 255, 255, 255};
         out->atlas = scene_render_gpu_upload_rgba(dev, white, 1, 1, false);
     }
-    float whiteU = hasAtlas ? 0.5f / 256.0f : 0.5f;
-    float whiteV = hasAtlas ? (atlasH - 0.5f) / fAtlasH : 0.5f;
+    float whiteU = atlasInfo.whiteU;
+    float whiteV = atlasInfo.whiteV;
 
     tCarDesign     *design   = &CarDesigns[designIdx];
     int             numPols  = design->byNumPols;
-    int             numCoords = design->byNumCoords;
     tVec3          *coords   = design->pCoords;
     tPolygon       *pols     = design->pPols;
-    tAnimation     *pAnms    = design->pAnms;
-    tCarColorRemap *remap    = &car_flat_remap[designIdx];
 
     if (!coords || !pols || numPols == 0) return false;
 
     /* *2 for front + back faces per polygon (pBacks[]), plus two shadow quads */
-    GRHWMeshVertex *vertices = calloc((size_t)(numPols * 8 + 8), sizeof(GRHWMeshVertex));
-    uint32         *indices  = calloc((size_t)(numPols * 12 + 12), sizeof(uint32));
+    GRHWMeshVertex *vertices = calloc((size_t)(numPols * CAR_MESH_GPU_MAX_VERTICES_PER_POLYGON + 8),
+                                      sizeof(GRHWMeshVertex));
+    uint32         *indices  = calloc((size_t)(numPols * CAR_MESH_GPU_MAX_INDICES_PER_POLYGON + 12),
+                                      sizeof(uint32));
     if (!vertices || !indices) {
         free(vertices); free(indices);
         if (out->atlas) { SDL_ReleaseGPUTexture(dev, out->atlas); out->atlas = NULL; }
         return false;
     }
 
+    bool advancedCars = (textures_off & TEX_OFF_ADVANCED_CARS) != 0;
+
     /* Build one vertex buffer per animation frame; share one index buffer (geometry is
-     * identical across frames — only UV coordinates change for animated wheel polys). */
+     * identical across frames - only UV coordinates change for animated wheel polys). */
     for (int animFrame = 0; animFrame < GRHW_ANIM_FRAMES; animFrame++) {
     int vertCount = 0, idxCount = 0;
 
-    for (int p = 0; p < numPols; p++) {
-        uint32 tex = pols[p].uiTex;
-        if (tex & SURFACE_FLAG_SKIP_RENDER) continue;
-        tex = resolve_car_tex(tex, pAnms, animFrame, carIdx & 1);
-
-        bool isTextured = hasAtlas && (tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                          (uint8)tex < (uint8)numTiles;
-
-        float u0, u1, v0, v1, cr, cg, cb, ca;
-
-        if (isTextured) {
-            uint8 tileIdx = (uint8)tex;
-            int col = tileIdx % 4, row = tileIdx / 4;
-            u0 = (col * 64.0f) / 256.0f;
-            u1 = ((col + 1) * 64.0f) / 256.0f;
-            v0 = (row * 64.0f) / fAtlasH;
-            v1 = ((row + 1) * 64.0f) / fAtlasH;
-            if (tex & SURFACE_FLAG_FLIP_HORIZ) { float t = u0; u0 = u1; u1 = t; }
-            if (tex & SURFACE_FLAG_FLIP_VERT)  { float t = v0; v0 = v1; v1 = t; }
-            cr = cg = cb = ca = 1.0f;
-        } else {
-            uint8 colorIdx = (uint8)tex;
-            if ((textures_off & TEX_OFF_ADVANCED_CARS) != 0 &&
-                !(tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                remap->uiColorFrom != 0xFFFFFFFF &&
-                colorIdx == (uint8)remap->uiColorFrom)
-                colorIdx = (uint8)remap->uiColorTo;
-            const tColor *c = &pal[colorIdx];
-            cr = (c->byR * 255.0f / 63.0f) / 255.0f;
-            cg = (c->byG * 255.0f / 63.0f) / 255.0f;
-            cb = (c->byB * 255.0f / 63.0f) / 255.0f;
-            ca = 1.0f;
-            u0 = u1 = whiteU;
-            v0 = v1 = whiteV;
-        }
-
-        int baseVert = vertCount;
-
-        /* Swap u0/u1 to compensate for the scene renderer's horizontal mirror.
-         * SURFACE_FLAG_FLIP_HORIZ pre-swaps, so together this produces the
-         * intended horizontal flip. */
-        float uvs[4][2] = {
-            { u1, v0 }, { u0, v0 }, { u0, v1 }, { u1, v1 }
-        };
-
-        for (int v = 0; v < 4; v++) {
-            uint8 vi = pols[p].verts[v];
-            if (vi >= (uint8)numCoords) vi = 0;
-            GRHWMeshVertex *mv = &vertices[vertCount++];
-            mv->position[0] = coords[vi].fX;
-            mv->position[1] = coords[vi].fY;
-            mv->position[2] = coords[vi].fZ;
-            mv->uv[0]       = uvs[v][0];
-            mv->uv[1]       = uvs[v][1];
-            mv->color[0]    = cr;
-            mv->color[1]    = cg;
-            mv->color[2]    = cb;
-            mv->color[3]    = ca;
-        }
-
-        indices[idxCount++] = (uint32)(baseVert + 0);
-        indices[idxCount++] = (uint32)(baseVert + 1);
-        indices[idxCount++] = (uint32)(baseVert + 2);
-        indices[idxCount++] = (uint32)(baseVert + 0);
-        indices[idxCount++] = (uint32)(baseVert + 2);
-        indices[idxCount++] = (uint32)(baseVert + 3);
-    }
-
-    /* Back-face polygons (reversed winding), following SW renderer logic (car.c:1647):
-       - FLIP_BACKFACE + BACK: front=uiTex, back=pBacks[p]  (explicit back texture)
-       - FLIP_BACKFACE only:   both sides use the same resolved texture (double-sided)
-       - BACK only or neither: front only — no reversed polygon needed (pBacks unused in SW) */
-    for (int p = 0; p < numPols; p++) {
-        uint32 rawFront = pols[p].uiTex;
-        if (rawFront & SURFACE_FLAG_SKIP_RENDER) continue;
-        if (!(rawFront & SURFACE_FLAG_FLIP_BACKFACE)) continue;
-
-        uint32 tex;
-        if (rawFront & SURFACE_FLAG_BACK) {
-            if (!design->pBacks) continue;
-            tex = design->pBacks[p];
-        } else {
-            tex = resolve_car_tex(rawFront, pAnms, animFrame, carIdx & 1);
-        }
-        if (tex & SURFACE_FLAG_SKIP_RENDER) continue;
-
-        bool isTexturedBack = hasAtlas && (tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                              (uint8)tex < (uint8)numTiles;
-
-        float u0b, u1b, v0b, v1b, crb, cgb, cbb, cab;
-
-        if (isTexturedBack) {
-            uint8 tileIdx = (uint8)tex;
-            int col = tileIdx % 4, row = tileIdx / 4;
-            u0b = (col * 64.0f) / 256.0f;
-            u1b = ((col + 1) * 64.0f) / 256.0f;
-            v0b = (row * 64.0f) / fAtlasH;
-            v1b = ((row + 1) * 64.0f) / fAtlasH;
-            if (tex & SURFACE_FLAG_FLIP_HORIZ) { float t = u0b; u0b = u1b; u1b = t; }
-            if (tex & SURFACE_FLAG_FLIP_VERT)  { float t = v0b; v0b = v1b; v1b = t; }
-            crb = cgb = cbb = cab = 1.0f;
-        } else {
-            uint8 colorIdx = (uint8)tex;
-            if ((textures_off & TEX_OFF_ADVANCED_CARS) != 0 &&
-                !(tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                remap->uiColorFrom != 0xFFFFFFFF &&
-                colorIdx == (uint8)remap->uiColorFrom)
-                colorIdx = (uint8)remap->uiColorTo;
-            const tColor *c = &pal[colorIdx];
-            crb = (c->byR * 255.0f / 63.0f) / 255.0f;
-            cgb = (c->byG * 255.0f / 63.0f) / 255.0f;
-            cbb = (c->byB * 255.0f / 63.0f) / 255.0f;
-            cab = 1.0f;
-            u0b = u1b = whiteU;
-            v0b = v1b = whiteV;
-        }
-
-        /* Each vertex keeps the texture corner it has on the front face
-         * ({u1,v0}, {u0,v0}, {u0,v1}, {u1,v1} for vertices 0-3), so slot v,
-         * which holds vertex 3 - v, takes corner 3 - v. SW draws the back side
-         * with the polygon's own vertex order and corners; for a polygon facing
-         * away on screen POLYTEX swaps vertices 0/1 and 2/3 together with their
-         * u, so every vertex keeps its corner there too (polytex.c 534-592,
-         * ed_surface_compute_render_uvs). Corner v for slot v would turn the
-         * back texture upside down; on the inside of the wheel panels (tile 1:
-         * solid black top, rounded bottom with transparent corners) that shows
-         * as black wedges below the car. */
-        int baseVert = vertCount;
-        float uvsBack[4][2] = {
-            { u1b, v1b }, { u0b, v1b }, { u0b, v0b }, { u1b, v0b }
-        };
-        for (int v = 0; v < 4; v++) {
-            uint8 vi = pols[p].verts[3 - v];  /* reversed vertex order */
-            if (vi >= (uint8)numCoords) vi = 0;
-            GRHWMeshVertex *mv = &vertices[vertCount++];
-            mv->position[0] = coords[vi].fX;
-            mv->position[1] = coords[vi].fY;
-            mv->position[2] = coords[vi].fZ;
-            mv->uv[0]       = uvsBack[v][0];
-            mv->uv[1]       = uvsBack[v][1];
-            mv->color[0]    = crb;
-            mv->color[1]    = cgb;
-            mv->color[2]    = cbb;
-            mv->color[3]    = cab;
-        }
-        indices[idxCount++] = (uint32)(baseVert + 0);
-        indices[idxCount++] = (uint32)(baseVert + 1);
-        indices[idxCount++] = (uint32)(baseVert + 2);
-        indices[idxCount++] = (uint32)(baseVert + 0);
-        indices[idxCount++] = (uint32)(baseVert + 2);
-        indices[idxCount++] = (uint32)(baseVert + 3);
-    }
+    /* Body: front quads, then the reversed back quads (car_mesh_gpu.c). */
+    car_mesh_gpu_build_body(designIdx, animFrame, carIdx & 1, pal, advancedCars,
+                            &atlasInfo, vertices, indices, &vertCount, &idxCount);
 
     if (animFrame == 0) out->bodyIndexCount = idxCount;
 
@@ -712,14 +544,24 @@ typedef struct {
     float fLeftEdge, fRightEdge;
 } GRHWGroundRule;
 
+/* getbankz() divides by zero for a point beyond the chunk's last ground point,
+ * as the original game does, and then returns an infinity or NaN. Carried into
+ * another chunk's height query that reaches an (int) conversion of NaN. A
+ * result that is not finite is replaced by fallback. */
+static float hw_bank_height(float y, int chunk, tData *data, float fallback)
+{
+    float h = (float)getbankz(y, chunk, data);
+    return isfinite(h) ? h : fallback;
+}
+
 static float ground_rule_height(const GRHWGroundRule *g, float x, float y)
 {
     if (g->tunnel)
         return (float)getroadz(x, y, g->chunk);
     if (g->kind == GRHW_GROUND_BANK)
-        return (float)getbankz(y, g->chunk, NULL);
+        return hw_bank_height(y, g->chunk, NULL, (float)getroadz(x, y, g->chunk));
     if (g->kind == GRHW_GROUND_FLOOR && (y > g->fLeftEdge || y < g->fRightEdge))
-        return (float)getbankz(y, g->chunk, NULL);
+        return hw_bank_height(y, g->chunk, NULL, (float)getroadz(x, y, g->chunk));
     return (float)getgroundz(x, y, g->chunk);
 }
 
@@ -1797,7 +1639,8 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
                 if (tunnel)
                     pointHeight = (float)getroadz(localX0, localY0, shadowChunk);
                 else if (outsideShoulder)
-                    pointHeight = (float)getbankz(localY0, shadowChunk, NULL);
+                    pointHeight = hw_bank_height(localY0, shadowChunk, NULL,
+                                                 (float)getroadz(localX0, localY0, shadowChunk));
                 else
                     pointHeight = (float)getgroundz(localX0, localY0, shadowChunk);
                 havePointHeight = true;
@@ -1839,7 +1682,8 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
                 float p3x = sd->pointAy[3].fX, p3y = sd->pointAy[3].fY, p3z = sd->pointAy[3].fZ;
                 float lx = sd->pointAy[0].fX*(wx+p3x) + sd->pointAy[1].fX*(wy+p3y) + sd->pointAy[2].fX*(wz+p3z);
                 float ly = sd->pointAy[0].fY*(wx+p3x) + sd->pointAy[1].fY*(wy+p3y) + sd->pointAy[2].fY*(wz+p3z);
-                float lz = (float)getbankz(ly, shadowChunk, &tempData);
+                /* The separated frame is flattened, so 0 is its road height. */
+                float lz = hw_bank_height(ly, shadowChunk, &tempData, 0.0f);
                 groundZ = sd->pointAy[2].fX*lx + sd->pointAy[2].fY*ly + sd->pointAy[2].fZ*lz - p3z;
                 /* pointAy[2] is forced to (0,0,1) by calculateseparatedcoordinatesystem,
                  * so this plane has no XY tilt and the skew below is always zero. */

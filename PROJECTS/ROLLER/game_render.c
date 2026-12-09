@@ -284,6 +284,19 @@ void game_render_end_frame(GameRenderer *renderer) {
     if (renderer->mode == GAME_RENDER_SOFTWARE) {
         game_render_sw_end_frame(renderer->sw);
     } else if (renderer->mode == GAME_RENDER_GPU) {
+#if !defined(ROLLER_EDITOR_CORE)
+        /* A race's frames until race_update starts the fade-in (3d.c sets
+         * fadedin there, after the first frame is drawn) are shown black by
+         * SW: play_game_init sets palette brightness 0 and no palette fade
+         * runs yet. The GPU scene does not use the palette brightness, so it
+         * would show that frame at full brightness. It is not presented; the
+         * window keeps the black frame play_game_init presented
+         * (set_black_palette_now). */
+        if (!fadedin) {
+            scene_render_gpu_cancel_frame(renderer->gpu);
+            return;
+        }
+#endif
         int iHudW = renderer->hudW > 0 ? renderer->hudW : (XMAX > 0 ? XMAX : 640);
         int iHudH = renderer->hudH > 0 ? renderer->hudH : (YMAX > 0 ? YMAX : 400);
         if (fade_palette_active())

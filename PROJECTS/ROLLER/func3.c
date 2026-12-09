@@ -20,6 +20,7 @@
 #include "rollercomms.h"
 #include "net_types.h"
 #include "scene_render.h"
+#include "menu_render.h"
 #include "snapshot.h"
 #include <memory.h>
 #include <string.h>
@@ -259,6 +260,47 @@ static char byWinnerScreenAnimFrame = 0;
 static int iWinnerScreenDisplayDuration = 0;
 static eFunc3ScreenPhase eWinnerScreenPhase = eFUNC3_SCREEN_PHASE_INACTIVE;
 static SceneRenderer *pWinnerScreenScene = NULL;
+// Added by ROLLER: nonzero when the GPU menu renderer draws this screen
+// (hardware mode); zero runs the software path below unchanged.
+static int iWinnerScreenUseMenuRenderer = 0;
+
+// Added by ROLLER: the winner screen through the menu renderer. Same picture
+// as the software path: winner.bm, the car as DrawCar draws it, the driver
+// name; the fade is the menu renderer's.
+static void WinnerScreenDrawMenuRenderer(void)
+{
+  MenuRenderer *pRenderer = GetMenuRenderer();
+  MenuRenderCarScene carScene = {
+    .carDesign = iWinnerScreenCarDesign,
+    .bodyVariant = byWinnerScreenAnimFrame,
+    .distance = 2200.0f,
+    .angle = 512,
+    .viewportX = 0,
+    .viewportY = 115,
+    .viewportW = winw,
+    .viewportH = winh - 115,
+  };
+
+  menu_render_begin_frame(pRenderer);
+  if (!front_fade) {
+    front_fade = -1;
+    menu_render_begin_fade(pRenderer, 1, 32);
+    eWinnerScreenPhase = eFUNC3_SCREEN_PHASE_FADE_IN;
+  }
+  menu_render_background(pRenderer, 0);
+  menu_render_draw_car_scene(pRenderer, &carScene);
+  menu_render_set_layer(pRenderer, MENU_LAYER_FOREGROUND);
+  menu_render_text(pRenderer, 1, driver_names[result_order[0]], font3_ascii, font3_offsets,
+                   320, 120, 0x8Fu, 1, palette);
+  menu_render_end_frame(pRenderer);
+}
+
+static int WinnerScreenFadeComplete(void)
+{
+  if (iWinnerScreenUseMenuRenderer)
+    return !menu_render_fade_active(GetMenuRenderer());
+  return Func3PaletteFadeComplete();
+}
 
 //00056070
 void WinnerScreenEnter(int carDesign, char byFlags)
@@ -308,7 +350,11 @@ void WinnerScreenEnter(int carDesign, char byFlags)
   Car[0].nRoll = 0;
   Car[0].nPitch = 0;
   set_starts(0);
-  scene = scene_render_create(ROLLERGetGPUDevice(), ROLLERGetWindow());
+  // Added by ROLLER: hardware mode draws through the GPU menu renderer. The
+  // software path needs only the SW scene: its quads never go to a GPU
+  // backend (use_gpu stays false), so none is created.
+  iWinnerScreenUseMenuRenderer = GetMenuRenderer() && menu_render_uses_gpu(GetMenuRenderer());
+  scene = iWinnerScreenUseMenuRenderer ? NULL : scene_render_create(NULL, NULL);
   pWinnerScreenScene = scene;
 
   for (int i = 0; i < 16; ++i) {
@@ -339,6 +385,11 @@ void WinnerScreenEnter(int carDesign, char byFlags)
     scene_render_load_texture(scene, cartex_vga[car_texmap[carDesign] - 1],
                               256, 0, car_texmap[carDesign], gfx_size);
   }
+  if (iWinnerScreenUseMenuRenderer) {
+    menu_render_load_blocks(GetMenuRenderer(), 0, front_vga[0], palette);
+    menu_render_load_blocks(GetMenuRenderer(), 1, front_vga[1], palette);
+    menu_render_load_car_mesh_variant(GetMenuRenderer(), carDesign, byFlags & 1, palette);
+  }
   NoOfTextures = 255;
   if ( SVGA_ON )
     scr_size = 128;
@@ -366,24 +417,28 @@ int WinnerScreenUpdate(void)
   if (!iWinnerScreenActive)
     return -1;
 
-  pScrBuf = scrbuf;
-  pWinnerImage = front_vga[0];
-  if ( SVGA_ON )
-    uiBufSize = 256000;
-  else
-    uiBufSize = 64000;
+  if (iWinnerScreenUseMenuRenderer) {
+    WinnerScreenDrawMenuRenderer();
+  } else {
+    pScrBuf = scrbuf;
+    pWinnerImage = front_vga[0];
+    if ( SVGA_ON )
+      uiBufSize = 256000;
+    else
+      uiBufSize = 64000;
 
-  // dword copy
-  byBufSizeLow = uiBufSize;
-  uiDWordCount = uiBufSize >> 2;
-  memcpy(scrbuf, front_vga[0], 4 * uiDWordCount);
-  memcpy(&pScrBuf[4 * uiDWordCount], &pWinnerImage->iWidth + uiDWordCount, byBufSizeLow & 3);
+    // dword copy
+    byBufSizeLow = uiBufSize;
+    uiDWordCount = uiBufSize >> 2;
+    memcpy(scrbuf, front_vga[0], 4 * uiDWordCount);
+    memcpy(&pScrBuf[4 * uiDWordCount], &pWinnerImage->iWidth + uiDWordCount, byBufSizeLow & 3);
 
-  scene_render_set_target(pWinnerScreenScene, scrbuf, winw, winw, winh);
-  scene_render_set_viewport(pWinnerScreenScene, 0, 115, winw, winh - 115);
-  DrawCar(pWinnerScreenScene, iWinnerScreenCarDesign, 2200.0, 512, byWinnerScreenAnimFrame);
-  front_text(front_vga[1], driver_names[result_order[0]], font3_ascii, font3_offsets, 320, 120, 0x8Fu, 1u);
-  copypic(scrbuf, screen);
+    scene_render_set_target(pWinnerScreenScene, scrbuf, winw, winw, winh);
+    scene_render_set_viewport(pWinnerScreenScene, 0, 115, winw, winh - 115);
+    DrawCar(pWinnerScreenScene, iWinnerScreenCarDesign, 2200.0, 512, byWinnerScreenAnimFrame);
+    front_text(front_vga[1], driver_names[result_order[0]], font3_ascii, font3_offsets, 320, 120, 0x8Fu, 1u);
+    copypic(scrbuf, screen);
+  }
   if (SnapshotShouldStop())
     return -1;
 
@@ -394,7 +449,7 @@ int WinnerScreenUpdate(void)
     eWinnerScreenPhase = eFUNC3_SCREEN_PHASE_FADE_IN;
   }
   if (eWinnerScreenPhase == eFUNC3_SCREEN_PHASE_FADE_IN) {
-    if (!Func3PaletteFadeComplete())
+    if (!WinnerScreenFadeComplete())
       return 0;
     frames = 0;
     Func3BeginInputWait();
@@ -402,8 +457,9 @@ int WinnerScreenUpdate(void)
     return 0;
   }
   if (eWinnerScreenPhase == eFUNC3_SCREEN_PHASE_FADE_OUT) {
-    if (!Func3FinishFadeOut(&eWinnerScreenPhase))
+    if (!WinnerScreenFadeComplete())
       return 0;
+    eWinnerScreenPhase = eFUNC3_SCREEN_PHASE_DONE;
     return -1;
   }
 
@@ -416,7 +472,10 @@ int WinnerScreenUpdate(void)
   }
   if (iKeyPressed) {
     iWinnerScreenRetVal = 0;
-    fade_palette_begin(0);
+    if (iWinnerScreenUseMenuRenderer)
+      menu_render_begin_fade(GetMenuRenderer(), 0, 32);
+    else
+      fade_palette_begin(0);
     eWinnerScreenPhase = eFUNC3_SCREEN_PHASE_FADE_OUT;
     return 0;
   }
@@ -467,6 +526,9 @@ void WinnerScreenExit(void)
   remove_mapsels();
   scene_render_destroy(pWinnerScreenScene);
   pWinnerScreenScene = NULL;
+  if (iWinnerScreenUseMenuRenderer)
+    menu_render_free_car_mesh(GetMenuRenderer());
+  iWinnerScreenUseMenuRenderer = 0;
   gfx_size = iWinnerScreenOldGfxSize;
   if ( !iWinnerScreenRetVal )
     front_fade = 0;

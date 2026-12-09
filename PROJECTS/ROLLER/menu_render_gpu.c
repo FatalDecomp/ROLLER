@@ -8,6 +8,7 @@
 #include "roller.h"
 #include "debug_overlay.h"
 #include "scene_render_gpu.h" /* scene_render_gpu_upload_rgba/_buffer */
+#include "car_mesh_gpu.h"     /* car_mesh_gpu_build_body(), CarMeshGpuVertex */
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -43,12 +44,9 @@ typedef struct {
 
 #define MAX_DRAW_COMMANDS 512
 
-// 3D mesh vertex (must match HLSL MeshVertexInput layout: 36 bytes)
-typedef struct {
-    float position[3];
-    float uv[2];
-    float color[4];
-} MeshVertex;
+// 3D mesh vertex (must match HLSL MeshVertexInput layout: 36 bytes). The
+// car body comes from the shared builder, so this is its vertex type.
+typedef CarMeshGpuVertex MeshVertex;
 
 // Loaded mesh GPU buffers
 typedef struct {
@@ -126,6 +124,7 @@ struct MenuRendererGPU {
     MeshPreview carMesh;
     int loadedCarIdx;       // -1 = no car loaded (avoids per-frame reload)
     bool loadedAdvancedCars; // TEX_OFF_ADVANCED_CARS state when car mesh was built
+    int loadedBodyVariant;  // body variant (DrawCar byAnimFrame & 1) when car mesh was built
     int iLoadedTrackGen;    // g_iTrackLoadGeneration at build; -1 = no mesh (avoids per-frame reload)
     MeshPreview trackMesh;
 
@@ -1164,8 +1163,16 @@ static SDL_GPUTexture *BuildCarTextureAtlas(MenuRendererGPU *r, int carIdx,
 
 void menu_render_gpu_load_car_mesh(MenuRendererGPU *r, int carIdx, const tColor *pal)
 {
+    menu_render_gpu_load_car_mesh_variant(r, carIdx, 0, pal);
+}
+
+void menu_render_gpu_load_car_mesh_variant(MenuRendererGPU *r, int carIdx,
+                                           int bodyVariant, const tColor *pal)
+{
     bool wantAdvanced = (textures_off & TEX_OFF_ADVANCED_CARS) != 0;
-    if (r->loadedCarIdx == carIdx && r->carMesh.loaded && r->loadedAdvancedCars == wantAdvanced) return;
+    bodyVariant &= 1;
+    if (r->loadedCarIdx == carIdx && r->carMesh.loaded && r->loadedAdvancedCars == wantAdvanced &&
+        r->loadedBodyVariant == bodyVariant) return;
     menu_render_gpu_free_car_mesh(r);
 
     if (carIdx < 0 || carIdx > CAR_DESIGN_DEATH) return;
@@ -1175,279 +1182,51 @@ void menu_render_gpu_load_car_mesh(MenuRendererGPU *r, int carIdx, const tColor 
     int numCoords = design->byNumCoords;
     tVec3 *coords = design->pCoords;
     tPolygon *pols = design->pPols;
-    tAnimation *pAnms = design->pAnms;
     if (!coords || !pols || numPols == 0) return;
 
     // Build texture atlas from car texture data
     int numTiles = 0, atlasH = 0;
     SDL_GPUTexture *atlas = BuildCarTextureAtlas(r, carIdx, pal,
                                                  &numTiles, &atlasH);
-    bool hasAtlas = (atlas != NULL && numTiles > 0);
-    float fAtlasH = hasAtlas ? (float)atlasH : 1.0f;
+    CarMeshGpuAtlas atlasInfo = car_mesh_gpu_atlas(atlas != NULL, numTiles, atlasH);
 
-    // White pixel UV (center of bottom row, for flat-colored polygons)
-    float whiteU = hasAtlas ? 0.5f / 256.0f : 0.0f;
-    float whiteV = hasAtlas ? (atlasH - 0.5f) / fAtlasH : 0.0f;
-
-    // Each quad: up to 3×(4 verts + 6 indices): front + BACK reversed + FLIP_BACKFACE reversed
-    MeshVertex *vertices = calloc(numPols * 12 + 4, sizeof(MeshVertex));
-    uint32 *indices = calloc(numPols * 18 + 6, sizeof(uint32));
+    // Body from the shared builder (car_mesh_gpu.c), plus one shadow quad.
+    MeshVertex *vertices = calloc((size_t)numPols * CAR_MESH_GPU_MAX_VERTICES_PER_POLYGON + 4,
+                                  sizeof(MeshVertex));
+    uint32 *indices = calloc((size_t)numPols * CAR_MESH_GPU_MAX_INDICES_PER_POLYGON + 6,
+                             sizeof(uint32));
+    if (!vertices || !indices) {
+        free(vertices);
+        free(indices);
+        if (atlas) SDL_ReleaseGPUTexture(r->device, atlas);
+        return;
+    }
     int vertCount = 0, idxCount = 0;
 
-    tCarColorRemap *remap = &car_flat_remap[carIdx];
+    // Wheel animation frame 0, as in SW DrawCar, which takes wheel entries
+    // from frame 0 and body variants from byAnimFrame & 1 (the car select
+    // preview passes 0, the winner screen the winner's car index & 1).
+    car_mesh_gpu_build_body(carIdx, 0, bodyVariant, pal, wantAdvanced, &atlasInfo,
+                            vertices, indices, &vertCount, &idxCount);
 
-    for (int p = 0; p < numPols; p++) {
-        uint32 tex = pols[p].uiTex;
-        if (tex & SURFACE_FLAG_SKIP_RENDER) continue;
-
-        // Resolve animation texture lookups (use frame 0 for menu preview)
-        if ((tex & CAR_FLAG_ANMS_LOOKUP) && pAnms) {
-            tex = pAnms[(uint8)tex].framesAy[0];
-        }
-
-        bool isTextured = hasAtlas && (tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                          (uint8)tex < numTiles;
-
-        float u0, u1, v0, v1;
-        float cr, cg, cb, ca;
-
-        if (isTextured) {
-            // Textured polygon — compute UV rect for tile in atlas
-            uint8 tileIdx = (uint8)tex;
-            int col = tileIdx % 4;
-            int row = tileIdx / 4;
-            u0 = (col * 64.0f) / 256.0f;
-            u1 = ((col + 1) * 64.0f) / 256.0f;
-            v0 = (row * 64.0f) / fAtlasH;
-            v1 = ((row + 1) * 64.0f) / fAtlasH;
-
-            if (tex & SURFACE_FLAG_FLIP_HORIZ) {
-                float tmp = u0; u0 = u1; u1 = tmp;
-            }
-            if (tex & SURFACE_FLAG_FLIP_VERT) {
-                float tmp = v0; v0 = v1; v1 = tmp;
-            }
-
-            // Vertex color = white (texture provides all color)
-            cr = cg = cb = ca = 1.0f;
-        } else {
-            // Flat-colored polygon — palette color via vertex color
-            uint8 colorIdx = (uint8)tex;
-            if (wantAdvanced &&
-                !(tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                remap->uiColorFrom != 0xFFFFFFFF &&
-                colorIdx == (uint8)remap->uiColorFrom)
-                colorIdx = (uint8)remap->uiColorTo;
-
-            const tColor *c = &pal[colorIdx];
-            cr = (c->byR * 255.0f / 63.0f) / 255.0f;
-            cg = (c->byG * 255.0f / 63.0f) / 255.0f;
-            cb = (c->byB * 255.0f / 63.0f) / 255.0f;
-            ca = 1.0f;
-
-            // UV points to white pixel in atlas
-            u0 = u1 = whiteU;
-            v0 = v1 = whiteV;
-        }
-
-        int baseVert = vertCount;
-
-        // UV mapping matches game's startsx/startsy defaults:
-        // v0 → (right, top), v1 → (left, top),
-        // v2 → (left, bottom), v3 → (right, bottom)
-        float uvs[4][2] = {
-            { u1, v0 }, { u0, v0 }, { u0, v1 }, { u1, v1 }
-        };
-
-        for (int v = 0; v < 4; v++) {
-            uint8 vi = pols[p].verts[v];
-            if (vi >= numCoords) vi = 0;
-
-            MeshVertex *mv = &vertices[vertCount++];
-            // Game uses Z-up (X=forward, Y=lateral, Z=up);
-            // GPU pipeline uses Y-up (X=right, Y=up, Z=depth)
-            mv->position[0] = coords[vi].fY;   // GPU X = model lateral
-            mv->position[1] = coords[vi].fZ;   // GPU Y = model up
-            mv->position[2] = coords[vi].fX;   // GPU Z = model forward
-            mv->uv[0] = uvs[v][0];
-            mv->uv[1] = uvs[v][1];
-            mv->color[0] = cr;
-            mv->color[1] = cg;
-            mv->color[2] = cb;
-            mv->color[3] = ca;
-        }
-
-        // Two triangles: (0,1,2) and (0,2,3)
-        indices[idxCount++] = baseVert + 0;
-        indices[idxCount++] = baseVert + 1;
-        indices[idxCount++] = baseVert + 2;
-        indices[idxCount++] = baseVert + 0;
-        indices[idxCount++] = baseVert + 2;
-        indices[idxCount++] = baseVert + 3;
-
-        // Back face for BACK-only (no FLIP_BACKFACE) polygons.
-        // FLIP_BACKFACE polygons (with or without BACK) are handled in the loop below.
-        if ((tex & SURFACE_FLAG_BACK) && !(pols[p].uiTex & SURFACE_FLAG_FLIP_BACKFACE) && design->pBacks) {
-            uint32 backTex = design->pBacks[p];
-
-            float bu0, bu1, bv0, bv1;
-            float bcr, bcg, bcb;
-            bool backIsTextured = hasAtlas && (backTex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                                  (uint8)backTex < numTiles;
-            if (backIsTextured) {
-                uint8 btile = (uint8)backTex;
-                int bcol = btile % 4, brow = btile / 4;
-                bu0 = (bcol * 64.0f) / 256.0f;
-                bu1 = ((bcol + 1) * 64.0f) / 256.0f;
-                bv0 = (brow * 64.0f) / fAtlasH;
-                bv1 = ((brow + 1) * 64.0f) / fAtlasH;
-                if (backTex & SURFACE_FLAG_FLIP_HORIZ) { float t = bu0; bu0 = bu1; bu1 = t; }
-                if (backTex & SURFACE_FLAG_FLIP_VERT)  { float t = bv0; bv0 = bv1; bv1 = t; }
-                bcr = bcg = bcb = 1.0f;
-            } else {
-                uint8 colorIdx = (uint8)backTex;
-                if (wantAdvanced &&
-                    !(backTex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                    remap->uiColorFrom != 0xFFFFFFFF &&
-                    colorIdx == (uint8)remap->uiColorFrom)
-                    colorIdx = (uint8)remap->uiColorTo;
-                const tColor *bc = &pal[colorIdx];
-                bcr = (bc->byR * 255.0f / 63.0f) / 255.0f;
-                bcg = (bc->byG * 255.0f / 63.0f) / 255.0f;
-                bcb = (bc->byB * 255.0f / 63.0f) / 255.0f;
-                bu0 = bu1 = whiteU;
-                bv0 = bv1 = whiteV;
-            }
-
-            // Same UV layout as front; reversed winding makes it visible from the other side.
-            float back_uvs[4][2] = {
-                { bu1, bv0 }, { bu0, bv0 }, { bu0, bv1 }, { bu1, bv1 }
-            };
-
-            int backBase = vertCount;
-            for (int v = 0; v < 4; v++) {
-                uint8 vi = pols[p].verts[v];
-                if (vi >= numCoords) vi = 0;
-                MeshVertex *mv = &vertices[vertCount++];
-                mv->position[0] = coords[vi].fY;
-                mv->position[1] = coords[vi].fZ;
-                mv->position[2] = coords[vi].fX;
-                mv->uv[0] = back_uvs[v][0];
-                mv->uv[1] = back_uvs[v][1];
-                mv->color[0] = bcr;
-                mv->color[1] = bcg;
-                mv->color[2] = bcb;
-                mv->color[3] = 1.0f;
-            }
-
-            // Reversed winding: (0,2,1) and (0,3,2)
-            indices[idxCount++] = backBase + 0;
-            indices[idxCount++] = backBase + 2;
-            indices[idxCount++] = backBase + 1;
-            indices[idxCount++] = backBase + 0;
-            indices[idxCount++] = backBase + 3;
-            indices[idxCount++] = backBase + 2;
-        }
-    }
-
-    /* FLIP_BACKFACE pass: reversed-winding quad, matching game_render_hardware.c logic.
-       - FLIP_BACKFACE + BACK: reversed polygon uses pBacks[p] (explicit back texture)
-       - FLIP_BACKFACE only:   reversed polygon uses same resolved texture as front face */
-    for (int p = 0; p < numPols; p++) {
-        uint32 rawFront = pols[p].uiTex;
-        if (rawFront & SURFACE_FLAG_SKIP_RENDER) continue;
-        if (!(rawFront & SURFACE_FLAG_FLIP_BACKFACE)) continue;
-
-        uint32 tex;
-        if (rawFront & SURFACE_FLAG_BACK) {
-            if (!design->pBacks) continue;
-            tex = design->pBacks[p];
-        } else {
-            tex = rawFront;
-            if ((tex & CAR_FLAG_ANMS_LOOKUP) && pAnms)
-                tex = pAnms[(uint8)tex].framesAy[0];
-        }
-        if (tex & SURFACE_FLAG_SKIP_RENDER) continue;
-
-        bool isTextured = hasAtlas && (tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                          (uint8)tex < numTiles;
-
-        float u0, u1, v0, v1;
-        float cr, cg, cb;
-
-        if (isTextured) {
-            uint8 tileIdx = (uint8)tex;
-            int col = tileIdx % 4, row = tileIdx / 4;
-            u0 = (col * 64.0f) / 256.0f;
-            u1 = ((col + 1) * 64.0f) / 256.0f;
-            v0 = (row * 64.0f) / fAtlasH;
-            v1 = ((row + 1) * 64.0f) / fAtlasH;
-            if (tex & SURFACE_FLAG_FLIP_HORIZ) { float t = u0; u0 = u1; u1 = t; }
-            if (tex & SURFACE_FLAG_FLIP_VERT)  { float t = v0; v0 = v1; v1 = t; }
-            cr = cg = cb = 1.0f;
-        } else {
-            uint8 colorIdx = (uint8)tex;
-            if (wantAdvanced &&
-                !(tex & SURFACE_FLAG_APPLY_TEXTURE) &&
-                remap->uiColorFrom != 0xFFFFFFFF &&
-                colorIdx == (uint8)remap->uiColorFrom)
-                colorIdx = (uint8)remap->uiColorTo;
-            const tColor *c = &pal[colorIdx];
-            cr = (c->byR * 255.0f / 63.0f) / 255.0f;
-            cg = (c->byG * 255.0f / 63.0f) / 255.0f;
-            cb = (c->byB * 255.0f / 63.0f) / 255.0f;
-            u0 = u1 = whiteU;
-            v0 = v1 = whiteV;
-        }
-
-        /* Reversed vertex order (3,2,1,0) makes the quad visible from the back side. */
-        float uvs[4][2] = {
-            { u1, v0 }, { u0, v0 }, { u0, v1 }, { u1, v1 }
-        };
-        int baseVert = vertCount;
-        for (int v = 0; v < 4; v++) {
-            uint8 vi = pols[p].verts[3 - v];
-            if (vi >= numCoords) vi = 0;
-            MeshVertex *mv = &vertices[vertCount++];
-            mv->position[0] = coords[vi].fY;
-            mv->position[1] = coords[vi].fZ;
-            mv->position[2] = coords[vi].fX;
-            mv->uv[0] = uvs[v][0];
-            mv->uv[1] = uvs[v][1];
-            mv->color[0] = cr;
-            mv->color[1] = cg;
-            mv->color[2] = cb;
-            mv->color[3] = 1.0f;
-        }
-        indices[idxCount++] = (uint32)(baseVert + 0);
-        indices[idxCount++] = (uint32)(baseVert + 1);
-        indices[idxCount++] = (uint32)(baseVert + 2);
-        indices[idxCount++] = (uint32)(baseVert + 0);
-        indices[idxCount++] = (uint32)(baseVert + 2);
-        indices[idxCount++] = (uint32)(baseVert + 3);
-    }
-
-    // Shadow quad: semi-transparent ground plane computed from mesh bounding box
+    // Shadow quad: semi-transparent ground plane at the bottom of the mesh
+    // bounding box, in car space (X forward, Y lateral, Z up).
     {
         float minX = 1e18f, maxX = -1e18f;
-        float minY = 1e18f;
-        float minZ = 1e18f, maxZ = -1e18f;
+        float minY = 1e18f, maxY = -1e18f;
+        float minZ = 1e18f;
         for (int c = 0; c < numCoords; c++) {
-            float gx = coords[c].fX, gy = coords[c].fY, gz = coords[c].fZ;
-            // GPU X = game Y, GPU Y = game Z, GPU Z = game X
-            if (gy < minX) minX = gy;
-            if (gy > maxX) maxX = gy;
-            if (gz < minY) minY = gz;
-            if (gx < minZ) minZ = gx;
-            if (gx > maxZ) maxZ = gx;
+            if (coords[c].fX < minX) minX = coords[c].fX;
+            if (coords[c].fX > maxX) maxX = coords[c].fX;
+            if (coords[c].fY < minY) minY = coords[c].fY;
+            if (coords[c].fY > maxY) maxY = coords[c].fY;
+            if (coords[c].fZ < minZ) minZ = coords[c].fZ;
         }
-        // Place shadow at the bottom of the car
-        float shadowY = minY;
         float shadowCorners[4][3] = {
-            { minX, shadowY, minZ },
-            { minX, shadowY, maxZ },
-            { maxX, shadowY, maxZ },
-            { maxX, shadowY, minZ },
+            { minX, minY, minZ },
+            { maxX, minY, minZ },
+            { maxX, maxY, minZ },
+            { minX, maxY, minZ },
         };
         int shadowBase = vertCount;
         for (int v = 0; v < 4; v++) {
@@ -1455,14 +1234,14 @@ void menu_render_gpu_load_car_mesh(MenuRendererGPU *r, int carIdx, const tColor 
             mv->position[0] = shadowCorners[v][0];
             mv->position[1] = shadowCorners[v][1];
             mv->position[2] = shadowCorners[v][2];
-            mv->uv[0] = whiteU;
-            mv->uv[1] = whiteV;
+            mv->uv[0] = atlasInfo.whiteU;
+            mv->uv[1] = atlasInfo.whiteV;
             mv->color[0] = 0.0f;
             mv->color[1] = 0.0f;
             mv->color[2] = 0.0f;
             mv->color[3] = 0.5f;
         }
-        // CCW winding when viewed from above (+Y)
+        // Counter-clockwise seen from above (+Z)
         indices[idxCount++] = shadowBase + 0;
         indices[idxCount++] = shadowBase + 1;
         indices[idxCount++] = shadowBase + 2;
@@ -1481,6 +1260,7 @@ void menu_render_gpu_load_car_mesh(MenuRendererGPU *r, int carIdx, const tColor 
         r->carMesh.loaded = true;
         r->loadedCarIdx = carIdx;
         r->loadedAdvancedCars = wantAdvanced;
+        r->loadedBodyVariant = bodyVariant;
     } else if (atlas) {
         SDL_ReleaseGPUTexture(r->device, atlas);
     }
@@ -1515,12 +1295,22 @@ void menu_render_gpu_draw_car_preview(MenuRendererGPU *r, float angle, float dis
     // X' = cos*X - sin*Y; column-major layout inverts without negation)
     float yawRad = -(float)carYaw * (2.0f * 3.14159265f / 16384.0f);
     float cy = cosf(yawRad), sy = sinf(yawRad);
-    float model[16] = {
+    float yawModel[16] = {
          cy,  0.0f, sy,  0.0f,
         0.0f, 1.0f, 0.0f, 0.0f,
         -sy,  0.0f, cy,  0.0f,
         0.0f, 0.0f, 0.0f, 1.0f
     };
+    // The mesh is in car space (X forward, Y lateral, Z up); this preview
+    // works in Y-up space: GPU X = car Y, GPU Y = car Z, GPU Z = car X.
+    static const float carToYUp[16] = {
+        0.0f, 0.0f, 1.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    };
+    float model[16];
+    Mat4Multiply(model, yawModel, carToYUp);
 
     float view[16], proj[16], mv[16], mvp[16];
     MakeLookAt(view, eyeX, eyeY, eyeZ, 0.0f, 0.0f, 0.0f);
@@ -1557,6 +1347,116 @@ void menu_render_gpu_draw_car_preview(MenuRendererGPU *r, float angle, float dis
     cmd->vpY = (float)destY;
     cmd->vpW = (float)totalW;
     cmd->vpH = (float)totalH;
+    cmd->ePipeline = MESH_PIPELINE_CAR;
+}
+
+//---------------------------------------------------------------------------
+// Car scene drawn like func3.c DrawCar (winner screen)
+//---------------------------------------------------------------------------
+
+#define CAR_SCENE_NEAR 10.0f
+#define CAR_SCENE_FAR  1000000.0f
+
+/* View rows of transfrm.c calculatetransform for chunk -1 (no track chunk):
+ * the same expressions, written into vk[0..8] = vk1..vk9. */
+static void CarSceneViewRows(int iDirection, int iElevation, int iTilt, float vk[9])
+{
+    double v10 = tcos[iDirection] * tsin[iElevation];
+    vk[0] = tsin[iDirection] * tcos[iTilt] - (float)v10 * tsin[iTilt];
+    vk[1] = -tsin[iDirection] * tsin[iTilt] - (float)v10 * tcos[iTilt];
+    vk[2] = tcos[iDirection] * tcos[iElevation];
+    double v11 = tsin[iDirection] * tsin[iElevation];
+    vk[3] = -tcos[iDirection] * tcos[iTilt] - (float)v11 * tsin[iTilt];
+    vk[4] = tcos[iDirection] * tsin[iTilt] - (float)v11 * tcos[iTilt];
+    vk[5] = tsin[iDirection] * tcos[iElevation];
+    vk[6] = tcos[iElevation] * tsin[iTilt];
+    vk[7] = tcos[iElevation] * tcos[iTilt];
+    vk[8] = (float)(double)tsin[iElevation];
+}
+
+/* MVP for the loaded car as DrawCar draws it (func3.c), mapped into the
+ * scene viewport (NDC -1..1 across scene->viewportW x viewportH):
+ *  - model: Car[0] position, yaw, pitch and roll with DrawCar's rotation
+ *    terms; tiny-cars cheat scales car X and Y by 0.25 as DrawCar does;
+ *  - view: calculatetransform(-1, 0, -angle, 0, worldx, 0, worldz, 0, 0, 0)
+ *    with worldx = -distance * tcos[angle], worldz = distance * tsin[angle];
+ *  - projection: SW's xp = VIEWDIST * vx / vz + xbase, yp = VIEWDIST * vy / vz
+ *    + ybase, pixel x = xp * scr_size / 64, pixel y = (199 - yp) * scr_size / 64
+ *    inside the viewport. SW truncates to whole pixels; this does not. */
+static void CarSceneMvp(const MenuRenderCarScene *s, float mvp[16])
+{
+    int iAngle = s->angle & 0x3FFF;
+    float worldX = -s->distance * tcos[iAngle];
+    float worldZ = s->distance * tsin[iAngle];
+    float vk[9];
+    CarSceneViewRows(0, -iAngle & 0x3FFF, 0, vk);
+
+    // Model, column-major: column 0 = local X, column 1 = local Y, column 2 = local Z.
+    int iYaw = Car[0].nYaw & 0x3FFF, iPitch = Car[0].nPitch & 0x3FFF, iRoll = Car[0].nRoll & 0x3FFF;
+    float m00 = tcos[iYaw] * tcos[iPitch];
+    float m01 = tsin[iYaw] * tcos[iPitch];
+    float m02 = tsin[iPitch];
+    float m11 = tcos[iYaw] * m02 * tsin[iRoll] - tsin[iYaw] * tcos[iRoll];
+    float m12 = tsin[iYaw] * m02 * tsin[iRoll] + tcos[iYaw] * tcos[iRoll];
+    float m21 = -tsin[iRoll] * tcos[iPitch];
+    float m10 = -tcos[iYaw] * m02 * tcos[iRoll] - tsin[iYaw] * tsin[iRoll];
+    float m22 = -tsin[iYaw] * m02 * tcos[iRoll] + tcos[iYaw] * tsin[iRoll];
+    float m20 = tcos[iPitch] * tcos[iRoll];
+    float fScaleXY = (cheat_mode & CHEAT_MODE_TINY_CARS) ? 0.25f : 1.0f;
+    float model[16] = {
+        m00 * fScaleXY, m01 * fScaleXY, m02 * fScaleXY, 0.0f,
+        m11 * fScaleXY, m12 * fScaleXY, m21 * fScaleXY, 0.0f,
+        m10,            m22,            m20,            0.0f,
+        Car[0].pos.fX,  Car[0].pos.fY,  Car[0].pos.fZ,  1.0f
+    };
+
+    // View, column-major: vx = vk1 dx + vk4 dy + vk7 dz, vy = vk2 dx + vk5 dy + vk8 dz,
+    // vz = vk3 dx + vk6 dy + vk9 dz, d = world - (worldX, 0, worldZ).
+    float view[16] = {
+        vk[0], vk[1], vk[2], 0.0f,
+        vk[3], vk[4], vk[5], 0.0f,
+        vk[6], vk[7], vk[8], 0.0f,
+        -(vk[0] * worldX + vk[6] * worldZ),
+        -(vk[1] * worldX + vk[7] * worldZ),
+        -(vk[2] * worldX + vk[8] * worldZ),
+        1.0f
+    };
+
+    // Projection into the viewport's NDC; w = vz, depth 0 at near, 1 at far.
+    float k = (float)scr_size / 64.0f;
+    float w = (float)s->viewportW, h = (float)s->viewportH;
+    float d = (float)VIEWDIST;
+    float zA = CAR_SCENE_FAR / (CAR_SCENE_FAR - CAR_SCENE_NEAR);
+    float zB = -CAR_SCENE_FAR * CAR_SCENE_NEAR / (CAR_SCENE_FAR - CAR_SCENE_NEAR);
+    float proj[16] = {
+        2.0f * k * d / w, 0.0f, 0.0f, 0.0f,
+        0.0f, 2.0f * k * d / h, 0.0f, 0.0f,
+        2.0f * k * (float)xbase / w - 1.0f, 1.0f - 2.0f * k * (199.0f - (float)ybase) / h, zA, 1.0f,
+        0.0f, 0.0f, zB, 0.0f
+    };
+
+    float viewModel[16];
+    Mat4Multiply(viewModel, view, model);
+    Mat4Multiply(mvp, proj, viewModel);
+}
+
+void menu_render_gpu_draw_car_scene(MenuRendererGPU *r, const MenuRenderCarScene *s)
+{
+    if (!r || !s || !r->carMesh.loaded || r->meshDrawCount >= MAX_MESH_DRAWS) return;
+    if (r->loadedCarIdx != s->carDesign || r->loadedBodyVariant != (s->bodyVariant & 1)) return;
+    if (s->viewportW <= 0 || s->viewportH <= 0) return;
+
+    MeshDrawCommand *cmd = &r->meshDraws[r->meshDrawCount++];
+    cmd->vertexBuffer = r->carMesh.vertexBuffer;
+    cmd->indexBuffer = r->carMesh.indexBuffer;
+    cmd->texture = r->carMesh.texture;
+    cmd->indexCount = r->carMesh.indexCount;
+    cmd->iFirstIndex = 0;
+    CarSceneMvp(s, cmd->mvp);
+    cmd->vpX = (float)s->viewportX;
+    cmd->vpY = (float)s->viewportY;
+    cmd->vpW = (float)s->viewportW;
+    cmd->vpH = (float)s->viewportH;
     cmd->ePipeline = MESH_PIPELINE_CAR;
 }
 
