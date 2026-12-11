@@ -46,6 +46,27 @@
  * (g_bBrakeLights) first; the state is only updated while it asks. */
 bool car_lights_brake_on(int iCarIdx);
 
+/* Hazard lights (the option g_bHazardLights, off by default, checked by the
+ * caller): a car in the race whose health is above 0 and below
+ * CAR_LIGHTS_HAZARD_HEALTH, the damage at which it starts to smoke (control.c
+ * dospray spawns smoke while (fHealth + 34) / 100 < 0.66). The same race
+ * gates as the brake lights apply. No speed requirement.
+ * All cars blink in sync: on for the first half of every
+ * CAR_LIGHTS_HAZARD_PERIOD_TICKS ticks, from the same tick count as the brake
+ * lights (game_frame in a race, the replay frame in a replay). 24 ticks at the
+ * game's 36 Hz tick rate is 1.5 flashes per second, within the 1 to 2 Hz of
+ * road hazard lights (with the 50 and 100 Hz timer cheats it is faster). The
+ * phase is a function of the tick only, so it has no state that could go
+ * stale: a pause holds it, a replay rewind recomputes it. */
+#define CAR_LIGHTS_HAZARD_HEALTH       32.0f
+#define CAR_LIGHTS_HAZARD_PERIOD_TICKS 24
+
+/* True while car iCarIdx shows its hazard lights in the ON phase. */
+bool car_lights_hazard_on(int iCarIdx);
+
+/* The blink phase on its own: true in the ON half of the period. */
+bool car_lights_hazard_phase_on(int iTick);
+
 /* The derived rule on its own: true when the speed fell from fOldSpeed to
  * fNewSpeed over iTicks ticks by at least CAR_LIGHTS_BRAKE_FRACTION of
  * fBrakeRatePerTick per tick. Speeds are absolute values. */

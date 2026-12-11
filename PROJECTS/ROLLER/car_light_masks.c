@@ -84,7 +84,7 @@ static const tCarLightMask s_brakeDeath       = CAR_LIGHT_MASK(s_aReise);
 const tCarLightMask *car_light_mask(eCarLightVariant eVariant, int iCarType,
                                     bool bAdvancedCars)
 {
-    /* Both variants recolour the same texels. */
+    /* All variants recolour the same texels. */
     if (eVariant < 0 || eVariant >= CAR_LIGHT_VARIANT_COUNT)
         return NULL;
     /* LoadCarTexture loads the Y file only for car types 1-8. */
@@ -126,6 +126,13 @@ void car_light_variant_rgb(eCarLightVariant eVariant, const tColor *pColor,
 {
     float fIdleScale = pStrength ? pStrength->fIdleScale : CAR_LIGHT_IDLE_SCALE;
     float fLitBoost  = pStrength ? pStrength->fLitBoost  : CAR_LIGHT_LIT_BOOST;
+
+    if (eVariant == CAR_LIGHT_VARIANT_HAZARD) {
+        abyRgb[0] = CAR_LIGHT_HAZARD_R;
+        abyRgb[1] = CAR_LIGHT_HAZARD_G;
+        abyRgb[2] = CAR_LIGHT_HAZARD_B;
+        return;
+    }
 
     if (eVariant == CAR_LIGHT_VARIANT_IDLE) {
         /* The base colour as build_car_atlas converts it, scaled: same hue,

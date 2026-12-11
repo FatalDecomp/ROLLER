@@ -18,15 +18,25 @@
 #include "types.h"
 #include <stdbool.h>
 
-/* Variants of a car atlas with recoloured light texels. While the option is
- * on, every car with lights is drawn with one of them: IDLE (lights dimmed,
- * so they read as unlit running lights) or BRAKE (lights hot). With the
- * option off the car's own atlas is used. */
+/* Variants of a car atlas with recoloured light texels. While the brake
+ * lights option is on, every car with lights is drawn with IDLE (lights
+ * dimmed, so they read as unlit running lights) or BRAKE (lights hot); the
+ * hazard lights option draws HAZARD in the ON phase of the blink. With both
+ * options off the car's own atlas is used. */
 typedef enum {
     CAR_LIGHT_VARIANT_BRAKE = 0,
     CAR_LIGHT_VARIANT_IDLE,
+    CAR_LIGHT_VARIANT_HAZARD,  /* hazard lights, ON phase (a separate option) */
     CAR_LIGHT_VARIANT_COUNT
 } eCarLightVariant;
+
+/* Colour of every light texel in the hazard ON phase: amber, the colour of
+ * the amber squares painted into the REISE and DEATH tail lights, which the
+ * light test leaves as they are (a proposal reviewed on images, not from the
+ * original game). */
+#define CAR_LIGHT_HAZARD_R 255
+#define CAR_LIGHT_HAZARD_G 160
+#define CAR_LIGHT_HAZARD_B 0
 
 /* Default strengths of the two variants (chosen by the owner in game, not
  * from the original game):

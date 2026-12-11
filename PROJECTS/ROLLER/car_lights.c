@@ -86,18 +86,13 @@ static bool car_lights_speed_sample(tCarLightsState *pState, int iTick, float fS
     return false;
 }
 
-bool car_lights_brake_on(int iCarIdx)
+/* False where no light is shown (brake or hazard): the winner screen, the
+ * grid before the start (race_started is set at game_frame 145, control.c;
+ * replays are not gated on it), a finished car, a destroyed or exploding car
+ * (byStatusFlags 4 set by dodamage, 2 when exploded), a car out of the race
+ * (byLives negative). */
+static bool car_lights_car_in_race(int iCarIdx, const tCar *pCar, bool bReplay)
 {
-    if (iCarIdx < 0 || iCarIdx >= CAR_LIGHTS_NUM_CARS)
-        return false;
-    const tCar *pCar = &Car[iCarIdx];
-    bool bReplay = replaytype == 2;
-
-    /* Not lit: the winner screen, the grid before the start (race_started is
-     * set at game_frame 145, control.c; replays are not gated here because
-     * the derived rule needs a falling speed), a finished car, a destroyed or
-     * exploding car (byStatusFlags 4 set by dodamage, 2 when exploded), a car
-     * out of the race (byLives negative). */
     if (winner_mode)
         return false;
     if (!bReplay && !race_started)
@@ -105,6 +100,38 @@ bool car_lights_brake_on(int iCarIdx)
     if (finished_car[iCarIdx])
         return false;
     if ((pCar->byStatusFlags & 6) != 0 || (pCar->byLives & 0x80) != 0)
+        return false;
+    return true;
+}
+
+bool car_lights_hazard_phase_on(int iTick)
+{
+    int iPhase = iTick % CAR_LIGHTS_HAZARD_PERIOD_TICKS;
+    if (iPhase < 0)
+        iPhase += CAR_LIGHTS_HAZARD_PERIOD_TICKS;
+    return iPhase < CAR_LIGHTS_HAZARD_PERIOD_TICKS / 2;
+}
+
+bool car_lights_hazard_on(int iCarIdx)
+{
+    if (iCarIdx < 0 || iCarIdx >= CAR_LIGHTS_NUM_CARS)
+        return false;
+    const tCar *pCar = &Car[iCarIdx];
+    bool bReplay = replaytype == 2;
+    if (!car_lights_car_in_race(iCarIdx, pCar, bReplay))
+        return false;
+    if (!(pCar->fHealth > 0.0f && pCar->fHealth < CAR_LIGHTS_HAZARD_HEALTH))
+        return false;
+    return car_lights_hazard_phase_on(bReplay ? currentreplayframe : game_frame);
+}
+
+bool car_lights_brake_on(int iCarIdx)
+{
+    if (iCarIdx < 0 || iCarIdx >= CAR_LIGHTS_NUM_CARS)
+        return false;
+    const tCar *pCar = &Car[iCarIdx];
+    bool bReplay = replaytype == 2;
+    if (!car_lights_car_in_race(iCarIdx, pCar, bReplay))
         return false;
 
     int iSource = (bReplay || net_puppet_car[iCarIdx]) ? CAR_LIGHTS_SOURCE_SPEED

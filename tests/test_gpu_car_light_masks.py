@@ -207,7 +207,8 @@ class CarLightMaskSourceTests(unittest.TestCase):
         self.assertIn("return iMax >= 10;", code)
         self.assertIn("return iR >= 10 && 4 * iG <= iR && 4 * iB <= iR;", code)
         body = code_of(function_body_of(read("car_light_masks.c"), "void car_light_variant_rgb("))
-        idle = body[body.index("if (eVariant == CAR_LIGHT_VARIANT_IDLE) {"):body.index("return;")]
+        idle_start = body.index("if (eVariant == CAR_LIGHT_VARIANT_IDLE) {")
+        idle = body[idle_start:body.index("return;", idle_start)]
         for c in ("R", "G", "B"):
             self.assertIn("car_light_channel((float)(pColor->by%s * 255 / 63) * fIdleScale)" % c, idle)
         self.assertIn("float t = (float)iMax / 63.0f;", body)

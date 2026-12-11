@@ -189,11 +189,13 @@ class CarLightsSourceTests(unittest.TestCase):
         self.assertIn("bool bReplay = replaytype == 2;", code)
         self.assertIn("(bReplay || net_puppet_car[iCarIdx]) ? CAR_LIGHTS_SOURCE_SPEED", code)
         self.assertIn("int iTick = bReplay ? currentreplayframe : game_frame;", code)
+        gates = code_of(function_body(read("car_lights.c"), "static bool car_lights_car_in_race("))
         for gate in ("if (winner_mode)", "if (!bReplay && !race_started)", "if (finished_car[iCarIdx])",
                      "(pCar->byStatusFlags & 6) != 0 || (pCar->byLives & 0x80) != 0"):
-            self.assertIn(gate, code)
+            self.assertIn(gate, gates)
         # All gates come before any state is touched.
-        self.assertLess(code.index("if ((pCar->byStatusFlags & 6)"), code.index("pState = &s_aState[iCarIdx];"))
+        self.assertLess(code.index("if (!car_lights_car_in_race(iCarIdx, pCar, bReplay))"),
+                        code.index("pState = &s_aState[iCarIdx];"))
         # No random numbers, no writes to the cars.
         module = code_of(read("car_lights.c"))
         self.assertNotIn("ROLLERrand", module)
@@ -216,16 +218,28 @@ class LitAtlasDrawTests(unittest.TestCase):
 
     def test_off_returns_the_original_atlas(self) -> None:
         body = code_of(function_body(self.text, "static SDL_GPUTexture *car_body_atlas("))
-        off = body.index("if (!g_bBrakeLights) {")
-        self.assertIn("release_car_light_atlases(r->device, mesh);\n        return mesh->atlas;", body[off:])
-        self.assertLess(off, body.index("car_lights_brake_on(carIdx)"))
+        # Each option off releases its own copies; both off returns the
+        # car's own atlas before any state is read.
+        self.assertIn("if (!g_bHazardLights)\n        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_HAZARD);", body)
+        self.assertIn("if (!g_bBrakeLights) {\n        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_BRAKE);\n"
+                      "        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_IDLE);", body)
+        both_off = body.index("if (!g_bBrakeLights && !g_bHazardLights)\n        return mesh->atlas;")
+        for later in ("car_lights_hazard_on(carIdx)", "car_lights_brake_on(carIdx)",
+                      "car_light_strength(&strength);", " = car_light_atlas(r->device"):
+            self.assertLess(both_off, body.index(later), later)
+        # Brake off, hazard on: no brake or idle copy.
+        brake_off = body.index("if (!g_bBrakeLights)\n        return mesh->atlas;")
+        self.assertLess(body.index("car_lights_hazard_on(carIdx)"), brake_off)
+        self.assertLess(brake_off, body.index("car_lights_brake_on(carIdx)"))
         # On: brake copy while braking, else the idle copy; the car's own
         # atlas when it has no lights.
         self.assertIn("car_lights_brake_on(carIdx) ? CAR_LIGHT_VARIANT_BRAKE", body)
         self.assertIn(": CAR_LIGHT_VARIANT_IDLE;", body)
         self.assertIn("return lights ? lights : mesh->atlas;", body)
-        # The only way to a light copy is past the option check.
-        self.assertEqual(code_of(self.text).count("car_light_atlas(r->device"), 1)
+        # The ways to a light copy are all in car_body_atlas.
+        calls = r"(?<!release_)car_light_atlas\(r->device"
+        self.assertEqual(len(re.findall(calls, code_of(self.text))), 2)
+        self.assertEqual(len(re.findall(calls, body)), 2)
 
     def test_body_draws_use_the_chosen_atlas_and_shadows_do_not(self) -> None:
         code = code_of(self.draw)
@@ -275,7 +289,9 @@ class LitAtlasDrawTests(unittest.TestCase):
         block = body[change:body.index("eCarLightVariant variant")]
         self.assertIn("strength.fIdleScale != mesh->lightStrength.fIdleScale", block)
         self.assertIn("strength.fLitBoost != mesh->lightStrength.fLitBoost", block)
-        self.assertIn("release_car_light_atlases(r->device, mesh);", block)
+        self.assertIn("release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_BRAKE);", block)
+        self.assertIn("release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_IDLE);", block)
+        self.assertNotIn("CAR_LIGHT_VARIANT_HAZARD", block)
         self.assertIn("mesh->lightStrength = strength;", block)
 
     def test_shared_and_software_files_untouched(self) -> None:

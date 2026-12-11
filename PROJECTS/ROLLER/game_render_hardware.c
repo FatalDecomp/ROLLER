@@ -274,15 +274,19 @@ static SDL_GPUTexture *build_car_atlas(SDL_GPUDevice *dev, int carIdx,
     return tex;
 }
 
+static void release_car_light_atlas(SDL_GPUDevice *dev, GRHWCarMesh *mesh, int v)
+{
+    if (mesh->lightAtlas[v]) {
+        SDL_ReleaseGPUTexture(dev, mesh->lightAtlas[v]);
+        mesh->lightAtlas[v] = NULL;
+    }
+    mesh->lightAtlasTried[v] = false;
+}
+
 static void release_car_light_atlases(SDL_GPUDevice *dev, GRHWCarMesh *mesh)
 {
-    for (int v = 0; v < CAR_LIGHT_VARIANT_COUNT; v++) {
-        if (mesh->lightAtlas[v]) {
-            SDL_ReleaseGPUTexture(dev, mesh->lightAtlas[v]);
-            mesh->lightAtlas[v] = NULL;
-        }
-        mesh->lightAtlasTried[v] = false;
-    }
+    for (int v = 0; v < CAR_LIGHT_VARIANT_COUNT; v++)
+        release_car_light_atlas(dev, mesh, v);
 }
 
 /* Strengths of the light variants: the player's settings (roller.h,
@@ -325,23 +329,41 @@ static SDL_GPUTexture *car_light_atlas(SDL_GPUDevice *dev, int carIdx,
     return tex;
 }
 
-/* The atlas the car body is drawn with. Option off: always mesh->atlas, and
- * the light copies are released. Option on: the brake copy while the car is
- * braking (car_lights.c), else the idle copy with dimmed lights, so a lit
- * light stands out against the car's own unlit state; mesh->atlas when the
- * car has no lights. */
+/* The atlas the car body is drawn with (car_lights.c decides the states).
+ *  - Both options off: always mesh->atlas; all light copies are released.
+ *  - Hazard lights on, a damaged car in the ON phase of the blink: the hazard
+ *    copy (it wins over the brake state for that phase).
+ *  - Brake lights on: the brake copy while the car is braking, else the idle
+ *    copy with dimmed lights, so a lit light stands out against the car's own
+ *    unlit state.
+ *  - Otherwise, or when the car has no lights: mesh->atlas.
+ * The copies of an option that is off are released. */
 static SDL_GPUTexture *car_body_atlas(GameRendererHardware *r, int carIdx, GRHWCarMesh *mesh)
 {
+    if (!g_bHazardLights)
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_HAZARD);
     if (!g_bBrakeLights) {
-        release_car_light_atlases(r->device, mesh);
-        return mesh->atlas;
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_BRAKE);
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_IDLE);
     }
-    /* A changed strength setting: rebuild the copies with the new values. */
+    if (!g_bBrakeLights && !g_bHazardLights)
+        return mesh->atlas;
+
+    if (g_bHazardLights && car_lights_hazard_on(carIdx)) {
+        SDL_GPUTexture *hazard = car_light_atlas(r->device, carIdx, mesh, CAR_LIGHT_VARIANT_HAZARD);
+        if (hazard) return hazard;
+    }
+    if (!g_bBrakeLights)
+        return mesh->atlas;
+
+    /* A changed strength setting: rebuild the brake and idle copies with the
+     * new values (the hazard colour does not depend on them). */
     tCarLightStrength strength;
     car_light_strength(&strength);
     if (strength.fIdleScale != mesh->lightStrength.fIdleScale ||
         strength.fLitBoost != mesh->lightStrength.fLitBoost) {
-        release_car_light_atlases(r->device, mesh);
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_BRAKE);
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_IDLE);
         mesh->lightStrength = strength;
     }
     eCarLightVariant variant = car_lights_brake_on(carIdx) ? CAR_LIGHT_VARIANT_BRAKE

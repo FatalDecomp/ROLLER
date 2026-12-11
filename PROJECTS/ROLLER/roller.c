@@ -160,6 +160,7 @@ int   g_iCullMode        = 0;
 int   g_iCRTFilterMode   = 0;
 bool  g_bSignsOnTop      = false;
 bool  g_bBrakeLights     = false;
+bool  g_bHazardLights    = false;
 float g_fBrakeLightIdleDim = CAR_LIGHT_IDLE_SCALE;
 float g_fBrakeLightBoost   = CAR_LIGHT_LIT_BOOST;
 bool  g_bSurfaceDebugViz = false;
