@@ -18,11 +18,33 @@
 #include "types.h"
 #include <stdbool.h>
 
-/* Lit variants of a car atlas. Only the brake variant exists. */
+/* Variants of a car atlas with recoloured light texels. While the option is
+ * on, every car with lights is drawn with one of them: IDLE (lights dimmed,
+ * so they read as unlit running lights) or BRAKE (lights hot). With the
+ * option off the car's own atlas is used. */
 typedef enum {
     CAR_LIGHT_VARIANT_BRAKE = 0,
+    CAR_LIGHT_VARIANT_IDLE,
     CAR_LIGHT_VARIANT_COUNT
 } eCarLightVariant;
+
+/* Default strengths of the two variants (chosen by the owner in game, not
+ * from the original game):
+ *  - CAR_LIGHT_IDLE_SCALE: an idle light texel keeps its hue at this fraction
+ *    of its base brightness.
+ *  - CAR_LIGHT_LIT_BOOST: how far a lit texel goes from full red toward
+ *    white; the heat of a texel is LIT_BOOST * t^3, t its base brightness
+ *    (largest 6-bit channel / 63), clamped to 1. At heat 0 the texel is
+ *    (255, 40, 16), at heat 1 (255, 255, 216). With the default 0 every lit
+ *    texel is that one bright red; larger values turn the brightest texels
+ *    into a white-hot core while dim edge texels stay red or orange. */
+#define CAR_LIGHT_IDLE_SCALE 0.45f
+#define CAR_LIGHT_LIT_BOOST  0.0f
+
+typedef struct {
+    float fIdleScale;  /* default CAR_LIGHT_IDLE_SCALE */
+    float fLitBoost;   /* default CAR_LIGHT_LIT_BOOST */
+} tCarLightStrength;
 
 /* Colour test applied to the texels inside a rectangle. */
 typedef enum {
@@ -59,17 +81,19 @@ const tCarLightMask *car_light_mask(eCarLightVariant eVariant, int iCarType,
  * rectangle is a light. */
 bool car_light_texel_is_light(const tCarLightRect *pRect, const tColor *pColor);
 
-/* Lit RGB of a light texel (8-bit channels). */
-void car_light_lit_rgb(eCarLightVariant eVariant, const tColor *pColor,
-                       uint8 abyRgb[3]);
+/* RGB of a light texel in one variant (8-bit channels). pStrength NULL:
+ * CAR_LIGHT_IDLE_SCALE and CAR_LIGHT_LIT_BOOST. */
+void car_light_variant_rgb(eCarLightVariant eVariant, const tColor *pColor,
+                           const tCarLightStrength *pStrength, uint8 abyRgb[3]);
 
 /* Recolours the light texels of pMask in an RGBA atlas laid out like the
  * 8-bit car texture after sort_texture (256 texels wide, 64x64 tiles, four
  * per row; the same layout game_render_hardware.c build_car_atlas uses).
  * pTexData: the 8-bit texture; iNumTiles: its tile count; pPal: the palette
- * the RGBA atlas was converted with. Rectangles of tiles >= iNumTiles are
- * skipped. Returns the number of texels changed. */
+ * the RGBA atlas was converted with; pStrength as above. Rectangles of tiles
+ * >= iNumTiles are skipped. Returns the number of texels changed. */
 int car_light_apply(const tCarLightMask *pMask, eCarLightVariant eVariant,
+                    const tCarLightStrength *pStrength,
                     const uint8 *pTexData, int iNumTiles, const tColor *pPal,
                     uint8 *pRgba, int iAtlasW);
 

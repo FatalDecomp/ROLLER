@@ -64,9 +64,45 @@ def is_light(rule: str, rgb6) -> bool:
     return r >= 10 and 4 * g <= r and 4 * b <= r
 
 
-def lit_rgb(rgb6):
+def function_body_of(text: str, signature: str) -> str:
+    start = text.index(signature)
+    opening = text.index("{", start)
+    closing = text.index("\n}", opening)
+    return text[opening + 1:closing]
+
+
+def header_define(name: str) -> float:
+    match = re.search(r"#define %s\s+([0-9.]+)f" % name, read("car_light_masks.h"))
+    return float(match.group(1))
+
+
+def channel(value: float) -> int:
+    if value <= 0.0:
+        return 0
+    if value >= 255.0:
+        return 255
+    return int(value + 0.5)
+
+
+def base_rgb(rgb6):
+    return tuple(c * 255 // 63 for c in rgb6)
+
+
+def lit_rgb(rgb6, boost=None):
+    """Python copy of car_light_variant_rgb, brake variant."""
+    if boost is None:
+        boost = header_define("CAR_LIGHT_LIT_BOOST")
     m = min(max(rgb6), 63)
-    return (255, 16 + (m * m * 64) // (63 * 63), 8 + (m * m * 48) // (63 * 63))
+    t = m / 63.0
+    heat = min(1.0, max(0.0, boost * t * t * t))
+    return (255, channel(40.0 + 215.0 * heat), channel(16.0 + 200.0 * heat * heat))
+
+
+def idle_rgb(rgb6, scale=None):
+    """Python copy of car_light_variant_rgb, idle variant."""
+    if scale is None:
+        scale = header_define("CAR_LIGHT_IDLE_SCALE")
+    return tuple(channel(c * scale) for c in base_rgb(rgb6))
 
 
 def unmangle(path: Path) -> bytes:
@@ -151,7 +187,9 @@ class CarLightMaskSourceTests(unittest.TestCase):
             self.assertRegex(lookup, r"case CAR_%s:\s+return &s_" % car)
         self.assertNotIn("case CAR_F1WACK", lookup)
         self.assertIn("default:          return NULL;", lookup)
-        self.assertIn("if (eVariant != CAR_LIGHT_VARIANT_BRAKE)", body)
+        # Both variants (brake, idle) use the same rectangles.
+        self.assertIn("if (eVariant < 0 || eVariant >= CAR_LIGHT_VARIANT_COUNT)", body)
+        self.assertNotIn("CAR_LIGHT_VARIANT_IDLE", lookup[:lookup.index("bool car_light_texel_is_light(")])
         # X and Y tables, in that order, as FILE_TABLES lists them.
         pairs = dict(re.findall(r"static const tCarLightMask (s_aBrake\w+)\[2\]\s*=\s*\{([^;]*)\};", read("car_light_masks.c")))
         expected = {
@@ -168,9 +206,22 @@ class CarLightMaskSourceTests(unittest.TestCase):
         code = code_of(read("car_light_masks.c"))
         self.assertIn("return iMax >= 10;", code)
         self.assertIn("return iR >= 10 && 4 * iG <= iR && 4 * iB <= iR;", code)
-        self.assertIn("abyRgb[0] = 255;", code)
-        self.assertIn("abyRgb[1] = (uint8)(16 + (iMax * iMax * 64) / (63 * 63));", code)
-        self.assertIn("abyRgb[2] = (uint8)(8 + (iMax * iMax * 48) / (63 * 63));", code)
+        body = code_of(function_body_of(read("car_light_masks.c"), "void car_light_variant_rgb("))
+        idle = body[body.index("if (eVariant == CAR_LIGHT_VARIANT_IDLE) {"):body.index("return;")]
+        for c in ("R", "G", "B"):
+            self.assertIn("car_light_channel((float)(pColor->by%s * 255 / 63) * fIdleScale)" % c, idle)
+        self.assertIn("float t = (float)iMax / 63.0f;", body)
+        self.assertIn("float fHeat = fLitBoost * t * t * t;", body)
+        self.assertIn("if (fHeat > 1.0f) fHeat = 1.0f;", body)
+        self.assertIn("abyRgb[0] = 255;", body)
+        self.assertIn("abyRgb[1] = car_light_channel(40.0f + 215.0f * fHeat);", body)
+        self.assertIn("abyRgb[2] = car_light_channel(16.0f + 200.0f * fHeat * fHeat);", body)
+        self.assertIn("float fIdleScale = pStrength ? pStrength->fIdleScale : CAR_LIGHT_IDLE_SCALE;", body)
+        self.assertIn("float fLitBoost  = pStrength ? pStrength->fLitBoost  : CAR_LIGHT_LIT_BOOST;", body)
+        channel_body = code_of(function_body_of(read("car_light_masks.c"), "static uint8 car_light_channel("))
+        self.assertIn("return (uint8)(fValue + 0.5f);", channel_body)
+        self.assertEqual(header_define("CAR_LIGHT_IDLE_SCALE"), 0.45)
+        self.assertEqual(header_define("CAR_LIGHT_LIT_BOOST"), 0.0)
 
     def test_apply_uses_the_atlas_addressing(self) -> None:
         code = code_of(read("car_light_masks.c"))
@@ -216,19 +267,56 @@ class CarLightRuleTests(unittest.TestCase):
         self.assertFalse(is_light("ANY", (0, 0, 0)))
         self.assertFalse(is_light("ANY", (9, 9, 9)))
 
-    def test_lit_colour_is_bright_red(self) -> None:
-        previous = None
+    def test_lit_colour_is_brighter_at_every_boost(self) -> None:
+        for boost in (0.0, 0.5, 1.0, 3.0):
+            previous = None
+            for m in range(10, 64):
+                r, g, b = lit_rgb((m, 0, 0), boost)
+                self.assertEqual(r, 255)
+                self.assertGreaterEqual(g, b)
+                if previous:
+                    self.assertGreaterEqual(g, previous[1])
+                    self.assertGreaterEqual(b, previous[2])
+                previous = (r, g, b)
+                # Every lit texel is brighter than its base texel.
+                self.assertGreater(sum((r, g, b)), sum(base_rgb((m, 0, 0))) + 40, (boost, m))
+
+    def test_default_boost_is_one_bright_red(self) -> None:
+        # Boost 0 (the default): every lit texel is the same bright red.
         for m in range(10, 64):
-            r, g, b = lit_rgb((m, 0, 0))
-            self.assertEqual(r, 255)
-            self.assertLessEqual(g, 80)
-            self.assertLessEqual(b, 56)
-            self.assertGreater(r, 2 * g)
-            if previous:
-                self.assertGreaterEqual(g, previous[1])
-            previous = (r, g, b)
-        # Brighter than the brightest unlit red of the palette (252, 0, 0).
-        self.assertGreater(sum(lit_rgb((63, 0, 0))), 252)
+            self.assertEqual(lit_rgb((m, 0, 0)), (255, 40, 16))
+        self.assertEqual(lit_rgb((16, 7, 0)), (255, 40, 16))
+
+    def test_boost_gives_a_white_hot_core(self) -> None:
+        # Dim edge texels stay red, the brightest turn white-hot.
+        r, g, b = lit_rgb((15, 0, 0), 1.0)
+        self.assertLess(g, 60)
+        self.assertLess(b, 30)
+        self.assertEqual(lit_rgb((63, 0, 0), 1.0), (255, 255, 216))
+        # Heat is clamped: a larger boost cannot overflow.
+        self.assertEqual(lit_rgb((63, 0, 0), 3.0), (255, 255, 216))
+
+    def test_idle_colour_keeps_the_hue_darker(self) -> None:
+        scale = header_define("CAR_LIGHT_IDLE_SCALE")
+        for colour in ((63, 0, 0), (39, 0, 0), (25, 0, 0), (16, 7, 0), (53, 0, 0)):
+            idle = idle_rgb(colour)
+            base = base_rgb(colour)
+            for i, d in zip(idle, base):
+                self.assertLessEqual(abs(i - d * scale), 0.5)
+            self.assertLess(sum(idle), sum(base))
+        # Brake against idle: clearly brighter for every light red.
+        for m in range(10, 64):
+            self.assertGreater(sum(lit_rgb((m, 0, 0))), 2 * sum(idle_rgb((m, 0, 0))))
+
+    def test_default_lit_luminance_against_base_and_idle(self) -> None:
+        def luminance(rgb):
+            return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        for m in range(10, 64):
+            lit = luminance(lit_rgb((m, 0, 0)))
+            # Even against the brightest painted red (252, 0, 0) the lit state
+            # has about 1.57 times the luminance, and over 3 times the idle state.
+            self.assertGreater(lit, 1.5 * luminance(base_rgb((m, 0, 0))), m)
+            self.assertGreater(lit, 3.0 * luminance(idle_rgb((m, 0, 0))), m)
 
 
 @unittest.skipUnless((FATDATA / "XAUTO.BM").exists() and (FATDATA / "PALETTE.PAL").exists(),

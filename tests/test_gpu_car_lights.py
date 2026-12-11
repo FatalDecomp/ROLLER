@@ -219,7 +219,13 @@ class LitAtlasDrawTests(unittest.TestCase):
         off = body.index("if (!g_bBrakeLights) {")
         self.assertIn("release_car_light_atlases(r->device, mesh);\n        return mesh->atlas;", body[off:])
         self.assertLess(off, body.index("car_lights_brake_on(carIdx)"))
-        self.assertIn("return lit ? lit : mesh->atlas;", body)
+        # On: brake copy while braking, else the idle copy; the car's own
+        # atlas when it has no lights.
+        self.assertIn("car_lights_brake_on(carIdx) ? CAR_LIGHT_VARIANT_BRAKE", body)
+        self.assertIn(": CAR_LIGHT_VARIANT_IDLE;", body)
+        self.assertIn("return lights ? lights : mesh->atlas;", body)
+        # The only way to a light copy is past the option check.
+        self.assertEqual(code_of(self.text).count("car_light_atlas(r->device"), 1)
 
     def test_body_draws_use_the_chosen_atlas_and_shadows_do_not(self) -> None:
         code = code_of(self.draw)
@@ -255,9 +261,22 @@ class LitAtlasDrawTests(unittest.TestCase):
     def test_lit_copy_uses_the_build_palette(self) -> None:
         body = code_of(function_body(self.text, "static SDL_GPUTexture *car_light_atlas("))
         self.assertIn("build_car_atlas_rgba(carIdx, mesh->atlasPalette, &texData, &nTiles, &atlasH);", body)
-        self.assertIn("car_light_apply(mask, variant, texData, nTiles, mesh->atlasPalette, rgba, 256);", body)
+        self.assertIn("car_light_apply(mask, variant, &mesh->lightStrength, texData, nTiles,", body)
         self.assertIn("mesh->lightAtlasTried[variant] = true;", body)
         self.assertIn("if (gfx_size != 0) return NULL;", body)
+        strength = code_of(function_body(self.text, "static void car_light_strength("))
+        self.assertIn("strength->fIdleScale = g_fBrakeLightIdleDim;", strength)
+        self.assertIn("strength->fLitBoost  = g_fBrakeLightBoost;", strength)
+
+    def test_strength_change_rebuilds_the_copies(self) -> None:
+        body = code_of(function_body(self.text, "static SDL_GPUTexture *car_body_atlas("))
+        change = body.index("car_light_strength(&strength);")
+        self.assertLess(body.index("if (!g_bBrakeLights) {"), change)
+        block = body[change:body.index("eCarLightVariant variant")]
+        self.assertIn("strength.fIdleScale != mesh->lightStrength.fIdleScale", block)
+        self.assertIn("strength.fLitBoost != mesh->lightStrength.fLitBoost", block)
+        self.assertIn("release_car_light_atlases(r->device, mesh);", block)
+        self.assertIn("mesh->lightStrength = strength;", block)
 
     def test_shared_and_software_files_untouched(self) -> None:
         for name in ("car.c", "drawtrk3.c", "car_mesh_gpu.c", "car_mesh_gpu.h", "menu_render_gpu.c",

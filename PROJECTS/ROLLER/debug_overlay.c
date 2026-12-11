@@ -18,10 +18,12 @@
 #include "force_feedback.h"
 #include "menu_render.h"
 #include "game_render_hw.h"
+#include "car_light_masks.h"   /* CAR_LIGHT_IDLE_SCALE, CAR_LIGHT_LIT_BOOST */
 #include "3d.h"
 #include "sound.h"
 #include "view.h"
 #include "func2.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -1671,6 +1673,37 @@ static void DrawImageQualityFolder(DebugOverlay *pOverlay, bool bGPU) {
   }
 }
 
+/* A labelled float slider that shows its value while it is dragged and
+ * applies it to *pfValue (snapped to fStep) only once the left mouse button is
+ * released: one change per drag instead of one per step. *pfPending and
+ * *pbHeld are the caller's drag state (static, one pair per slider). Returns
+ * true on the frame the value changes. */
+static bool DrawReleaseSlider(struct nk_context *pCtx, const char *pszLabel, float *pfValue,
+                              float *pfPending, bool *pbHeld,
+                              float fMin, float fMax, float fStep) {
+  bool bApplied = false;
+  if (*pbHeld && !nk_input_is_mouse_down(&pCtx->input, NK_BUTTON_LEFT)) {
+    *pbHeld = false;
+    float fSnapped = roundf(*pfPending / fStep) * fStep;
+    if (fSnapped != *pfValue) {
+      *pfValue = fSnapped;
+      bApplied = true;
+    }
+  }
+  if (!*pbHeld)
+    *pfPending = *pfValue;
+  char buf[40];
+  snprintf(buf, sizeof(buf), "%s %.2f", pszLabel, *pfPending);
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
+  nk_label(pCtx, buf, NK_TEXT_LEFT);
+  float fNew = nk_slide_float(pCtx, fMin, *pfPending, fMax, fStep);
+  if (fNew != *pfPending) {
+    *pfPending = fNew;
+    *pbHeld = true;
+  }
+  return bApplied;
+}
+
 static void DrawSceneFolder(DebugOverlay *pOverlay, bool bGPU) {
   struct nk_context *pCtx = &pOverlay->nk;
   const bool bNoGPU = !bGPU;
@@ -1726,6 +1759,24 @@ static void DrawSceneFolder(DebugOverlay *pOverlay, bool bGPU) {
     InputSaveConfig();
   }
   DisableRowsEnd(pCtx, bNoGPU);
+
+  /* Brake light strengths. They do nothing while the option is off, so they
+   * are greyed out then (their own disable block: nk_widget_disable_begin
+   * cannot be nested). A new value rebuilds the light copies of the car
+   * atlases, so it is applied once the slider is released. */
+  bool bBrakeTuneOff = bNoGPU || !g_bBrakeLights;
+  DisableRowsBegin(pCtx, bBrakeTuneOff);
+  { static float s_fPending; static bool s_bHeld;
+    if (DrawReleaseSlider(pCtx, "Brake light idle dim", &g_fBrakeLightIdleDim, &s_fPending, &s_bHeld,
+                          BRAKE_LIGHT_IDLE_DIM_MIN, BRAKE_LIGHT_IDLE_DIM_MAX, BRAKE_LIGHT_IDLE_DIM_STEP))
+      InputSaveConfig();
+  }
+  { static float s_fPending; static bool s_bHeld;
+    if (DrawReleaseSlider(pCtx, "Brake light boost", &g_fBrakeLightBoost, &s_fPending, &s_bHeld,
+                          BRAKE_LIGHT_BOOST_MIN, BRAKE_LIGHT_BOOST_MAX, BRAKE_LIGHT_BOOST_STEP))
+      InputSaveConfig();
+  }
+  DisableRowsEnd(pCtx, bBrakeTuneOff);
 
   if (GraphicsSubfolderBegin(pOverlay, "Fog Settings", GFX_FOLDER_FOG)) {
     DisableRowsBegin(pCtx, bNoGPU);
@@ -1970,6 +2021,8 @@ static void ResetGraphicsSettings(void) {
   g_bVsync          = true;  g_iCRTFilterMode  = 0;
   g_bEmulateSoftwareTrackBorders = false;
   g_bBrakeLights    = false;
+  g_fBrakeLightIdleDim = CAR_LIGHT_IDLE_SCALE;
+  g_fBrakeLightBoost   = CAR_LIGHT_LIT_BOOST;
   game_render_set_render_scale(g_pGameRenderer,    g_fRenderScale);
   game_render_set_antialiasing(g_pGameRenderer,    g_iAntiAliasing);
   game_render_set_anisotropy_level(g_pGameRenderer,g_iAnisotropyLevel);

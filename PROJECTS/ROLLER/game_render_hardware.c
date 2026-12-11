@@ -66,12 +66,16 @@ typedef struct {
     /* The palette the atlas was converted with, so a lit copy differs from
      * the atlas only in its light texels. */
     tColor          atlasPalette[256];
-    /* Lit copies of the atlas (brake lights, an option): built on first use
-     * while the option is on, released with the atlas and when the option is
-     * off. Tried: built, or found to have no lights; not tried again until
+    /* Copies of the atlas with recoloured light texels (brake lights, an
+     * option; one per eCarLightVariant: brake, idle): built on first use while
+     * the option is on, released with the atlas and when the option is off.
+     * Tried: built, or found to have no lights; not tried again until
      * released. */
     SDL_GPUTexture *lightAtlas[CAR_LIGHT_VARIANT_COUNT];
     bool            lightAtlasTried[CAR_LIGHT_VARIANT_COUNT];
+    /* The strengths the copies above were built with; a settings change
+     * releases them (car_body_atlas). */
+    tCarLightStrength lightStrength;
 } GRHWCarMesh;
 
 /* View-depth span of one car's drawn body in the view being queued. Recorded
@@ -281,7 +285,15 @@ static void release_car_light_atlases(SDL_GPUDevice *dev, GRHWCarMesh *mesh)
     }
 }
 
-/* The lit copy of a car's atlas for one variant: the same conversion with
+/* Strengths of the light variants: the player's settings (roller.h,
+ * defaults CAR_LIGHT_IDLE_SCALE and CAR_LIGHT_LIT_BOOST). */
+static void car_light_strength(tCarLightStrength *strength)
+{
+    strength->fIdleScale = g_fBrakeLightIdleDim;
+    strength->fLitBoost  = g_fBrakeLightBoost;
+}
+
+/* The copy of a car's atlas for one light variant: the same conversion with
  * the same palette as mesh->atlas, then the light texels of the car's texture
  * file recoloured (car_light_masks.c). Built once; NULL when the texture file
  * has no lights (the formula car) or in the half-resolution texture layout,
@@ -304,7 +316,8 @@ static SDL_GPUTexture *car_light_atlas(SDL_GPUDevice *dev, int carIdx,
     int nTiles = 0, atlasH = 0;
     uint8 *rgba = build_car_atlas_rgba(carIdx, mesh->atlasPalette, &texData, &nTiles, &atlasH);
     if (!rgba) return NULL;
-    int changed = car_light_apply(mask, variant, texData, nTiles, mesh->atlasPalette, rgba, 256);
+    int changed = car_light_apply(mask, variant, &mesh->lightStrength, texData, nTiles,
+                                  mesh->atlasPalette, rgba, 256);
     SDL_GPUTexture *tex = changed > 0
         ? scene_render_gpu_upload_rgba(dev, rgba, 256, atlasH, false) : NULL;
     free(rgba);
@@ -312,19 +325,29 @@ static SDL_GPUTexture *car_light_atlas(SDL_GPUDevice *dev, int carIdx,
     return tex;
 }
 
-/* The atlas the car body is drawn with: mesh->atlas, or its lit copy while
- * the brake lights option is on and the car is braking (car_lights.c). With
- * the option off this is always mesh->atlas, and lit copies are released. */
+/* The atlas the car body is drawn with. Option off: always mesh->atlas, and
+ * the light copies are released. Option on: the brake copy while the car is
+ * braking (car_lights.c), else the idle copy with dimmed lights, so a lit
+ * light stands out against the car's own unlit state; mesh->atlas when the
+ * car has no lights. */
 static SDL_GPUTexture *car_body_atlas(GameRendererHardware *r, int carIdx, GRHWCarMesh *mesh)
 {
     if (!g_bBrakeLights) {
         release_car_light_atlases(r->device, mesh);
         return mesh->atlas;
     }
-    if (!car_lights_brake_on(carIdx))
-        return mesh->atlas;
-    SDL_GPUTexture *lit = car_light_atlas(r->device, carIdx, mesh, CAR_LIGHT_VARIANT_BRAKE);
-    return lit ? lit : mesh->atlas;
+    /* A changed strength setting: rebuild the copies with the new values. */
+    tCarLightStrength strength;
+    car_light_strength(&strength);
+    if (strength.fIdleScale != mesh->lightStrength.fIdleScale ||
+        strength.fLitBoost != mesh->lightStrength.fLitBoost) {
+        release_car_light_atlases(r->device, mesh);
+        mesh->lightStrength = strength;
+    }
+    eCarLightVariant variant = car_lights_brake_on(carIdx) ? CAR_LIGHT_VARIANT_BRAKE
+                                                           : CAR_LIGHT_VARIANT_IDLE;
+    SDL_GPUTexture *lights = car_light_atlas(r->device, carIdx, mesh, variant);
+    return lights ? lights : mesh->atlas;
 }
 
 /* Shadow footprint in car space: same X extents as the hitbox but narrower in

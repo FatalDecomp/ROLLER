@@ -84,7 +84,8 @@ static const tCarLightMask s_brakeDeath       = CAR_LIGHT_MASK(s_aReise);
 const tCarLightMask *car_light_mask(eCarLightVariant eVariant, int iCarType,
                                     bool bAdvancedCars)
 {
-    if (eVariant != CAR_LIGHT_VARIANT_BRAKE)
+    /* Both variants recolour the same texels. */
+    if (eVariant < 0 || eVariant >= CAR_LIGHT_VARIANT_COUNT)
         return NULL;
     /* LoadCarTexture loads the Y file only for car types 1-8. */
     int iSet = bAdvancedCars ? 1 : 0;
@@ -113,23 +114,45 @@ bool car_light_texel_is_light(const tCarLightRect *pRect, const tColor *pColor)
     return iR >= 10 && 4 * iG <= iR && 4 * iB <= iR;
 }
 
-void car_light_lit_rgb(eCarLightVariant eVariant, const tColor *pColor,
-                       uint8 abyRgb[3])
+static uint8 car_light_channel(float fValue)
 {
-    (void)eVariant;
-    /* Full red, plus a little green and blue that grows with the texel's
-     * brightness, so the light keeps its painted detail and its brightest
-     * parts read as a glow. The constants are a proposal reviewed on images,
-     * not taken from the original game. */
+    if (fValue <= 0.0f) return 0;
+    if (fValue >= 255.0f) return 255;
+    return (uint8)(fValue + 0.5f);
+}
+
+void car_light_variant_rgb(eCarLightVariant eVariant, const tColor *pColor,
+                           const tCarLightStrength *pStrength, uint8 abyRgb[3])
+{
+    float fIdleScale = pStrength ? pStrength->fIdleScale : CAR_LIGHT_IDLE_SCALE;
+    float fLitBoost  = pStrength ? pStrength->fLitBoost  : CAR_LIGHT_LIT_BOOST;
+
+    if (eVariant == CAR_LIGHT_VARIANT_IDLE) {
+        /* The base colour as build_car_atlas converts it, scaled: same hue,
+         * darker. */
+        abyRgb[0] = car_light_channel((float)(pColor->byR * 255 / 63) * fIdleScale);
+        abyRgb[1] = car_light_channel((float)(pColor->byG * 255 / 63) * fIdleScale);
+        abyRgb[2] = car_light_channel((float)(pColor->byB * 255 / 63) * fIdleScale);
+        return;
+    }
+
+    /* Lit: full red; green and blue rise with the texel's heat, so the
+     * brightest texels turn white-hot and dim edge texels stay red or orange.
+     * The light keeps its painted detail through the brightness ramp. */
     int iMax = pColor->byR > pColor->byG ? pColor->byR : pColor->byG;
     if (pColor->byB > iMax) iMax = pColor->byB;
     if (iMax > 63) iMax = 63;
+    float t = (float)iMax / 63.0f;
+    float fHeat = fLitBoost * t * t * t;
+    if (fHeat < 0.0f) fHeat = 0.0f;
+    if (fHeat > 1.0f) fHeat = 1.0f;
     abyRgb[0] = 255;
-    abyRgb[1] = (uint8)(16 + (iMax * iMax * 64) / (63 * 63));
-    abyRgb[2] = (uint8)(8 + (iMax * iMax * 48) / (63 * 63));
+    abyRgb[1] = car_light_channel(40.0f + 215.0f * fHeat);
+    abyRgb[2] = car_light_channel(16.0f + 200.0f * fHeat * fHeat);
 }
 
 int car_light_apply(const tCarLightMask *pMask, eCarLightVariant eVariant,
+                    const tCarLightStrength *pStrength,
                     const uint8 *pTexData, int iNumTiles, const tColor *pPal,
                     uint8 *pRgba, int iAtlasW)
 {
@@ -151,7 +174,7 @@ int car_light_apply(const tCarLightMask *pMask, eCarLightVariant eVariant,
                 if (!car_light_texel_is_light(pRect, &pPal[byIdx]))
                     continue;
                 uint8 *pPx = &pRgba[((iRow * 64 + y) * iAtlasW + iCol * 64 + x) * 4];
-                car_light_lit_rgb(eVariant, &pPal[byIdx], pPx);
+                car_light_variant_rgb(eVariant, &pPal[byIdx], pStrength, pPx);
                 ++iChanged;
             }
         }
