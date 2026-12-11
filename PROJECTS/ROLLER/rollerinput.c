@@ -3364,6 +3364,13 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
     return 1;
   }
 
+  if (InputStringEqualsNoCase(szName, "HazardLights")) {
+    if (!InputParseBoolSetting(szValue, &bValue))
+      return 0;
+    g_bHazardLights = bValue;
+    return 1;
+  }
+
   if (InputStringEqualsNoCase(szName, "BrakeLightIdleDim")) {
     g_fBrakeLightIdleDim = InputParseSliderSetting(szValue, CAR_LIGHT_IDLE_SCALE,
         BRAKE_LIGHT_IDLE_DIM_MIN, BRAKE_LIGHT_IDLE_DIM_MAX, BRAKE_LIGHT_IDLE_DIM_STEP);
@@ -3914,6 +3921,7 @@ void InputSaveConfig(void)
   fprintf(fp, "BrakeLights=%s\n", g_bBrakeLights ? "On" : "Off");
   fprintf(fp, "BrakeLightIdleDim=%.2f\n", g_fBrakeLightIdleDim);
   fprintf(fp, "BrakeLightBoost=%.1f\n", g_fBrakeLightBoost);
+  fprintf(fp, "HazardLights=%s\n", g_bHazardLights ? "On" : "Off");
   fprintf(fp, "ShowCarOnExplosion=%s\n", g_bShowCarOnExplosion ? "On" : "Off");
   fprintf(fp, "BrazilianMayte=%s\n", g_bBrazilianMayte ? "On" : "Off");
   fprintf(fp, "CRTFilter=%s\n",   g_iCRTFilterMode == 1 ? "VGA" :

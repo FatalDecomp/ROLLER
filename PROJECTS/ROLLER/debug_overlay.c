@@ -1751,6 +1751,16 @@ static void DrawSceneFolder(DebugOverlay *pOverlay, bool bGPU) {
     InputSaveConfig();
   }
 
+  /* Blinking amber tail lights on badly damaged cars (car_lights.c),
+   * hardware only, independent of the brake lights. Listed first so the
+   * brake light strength sliders follow the brake lights option directly. */
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+  int bHazardLights = (int)g_bHazardLights;
+  if (nk_checkbox_label(pCtx, "Hazard lights", &bHazardLights)) {
+    g_bHazardLights = (bool)bHazardLights;
+    InputSaveConfig();
+  }
+
   /* Brighter tail lights on braking cars (car_lights.c), hardware only. */
   nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
   int bBrakeLights = (int)g_bBrakeLights;
@@ -2021,6 +2031,7 @@ static void ResetGraphicsSettings(void) {
   g_bVsync          = true;  g_iCRTFilterMode  = 0;
   g_bEmulateSoftwareTrackBorders = false;
   g_bBrakeLights    = false;
+  g_bHazardLights   = false;
   g_fBrakeLightIdleDim = CAR_LIGHT_IDLE_SCALE;
   g_fBrakeLightBoost   = CAR_LIGHT_LIT_BOOST;
   game_render_set_render_scale(g_pGameRenderer,    g_fRenderScale);
