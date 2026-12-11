@@ -3341,6 +3341,13 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
     return 1;
   }
 
+  if (InputStringEqualsNoCase(szName, "BrakeLights")) {
+    if (!InputParseBoolSetting(szValue, &bValue))
+      return 0;
+    g_bBrakeLights = bValue;
+    return 1;
+  }
+
   if (InputStringEqualsNoCase(szName, "ShiftFreeze")) {
     g_bShiftFreezeEnabled = InputStringEqualsNoCase(szValue, "On") ||
                             InputStringEqualsNoCase(szValue, "1")  ||
@@ -3876,6 +3883,7 @@ void InputSaveConfig(void)
           g_iAntiAliasing == 1 ? "2x" : "Off");
   fprintf(fp, "Vsync=%s\n", g_bVsync ? "On" : "Off");
   fprintf(fp, "EmulateSoftwareTrackBorders=%s\n", g_bEmulateSoftwareTrackBorders ? "On" : "Off");
+  fprintf(fp, "BrakeLights=%s\n", g_bBrakeLights ? "On" : "Off");
   fprintf(fp, "ShowCarOnExplosion=%s\n", g_bShowCarOnExplosion ? "On" : "Off");
   fprintf(fp, "BrazilianMayte=%s\n", g_bBrazilianMayte ? "On" : "Off");
   fprintf(fp, "CRTFilter=%s\n",   g_iCRTFilterMode == 1 ? "VGA" :

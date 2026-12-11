@@ -1717,6 +1717,14 @@ static void DrawSceneFolder(DebugOverlay *pOverlay, bool bGPU) {
     game_render_set_emulate_software_track_borders(g_pGameRenderer, g_bEmulateSoftwareTrackBorders);
     InputSaveConfig();
   }
+
+  /* Brighter tail lights on braking cars (car_lights.c), hardware only. */
+  nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+  int bBrakeLights = (int)g_bBrakeLights;
+  if (nk_checkbox_label(pCtx, "Brake lights", &bBrakeLights)) {
+    g_bBrakeLights = (bool)bBrakeLights;
+    InputSaveConfig();
+  }
   DisableRowsEnd(pCtx, bNoGPU);
 
   if (GraphicsSubfolderBegin(pOverlay, "Fog Settings", GFX_FOLDER_FOG)) {
@@ -1961,6 +1969,7 @@ static void ResetGraphicsSettings(void) {
   g_iFpsDisplay     = 0;     g_bWireframe      = false;  g_iCullMode = 0;
   g_bVsync          = true;  g_iCRTFilterMode  = 0;
   g_bEmulateSoftwareTrackBorders = false;
+  g_bBrakeLights    = false;
   game_render_set_render_scale(g_pGameRenderer,    g_fRenderScale);
   game_render_set_antialiasing(g_pGameRenderer,    g_iAntiAliasing);
   game_render_set_anisotropy_level(g_pGameRenderer,g_iAnisotropyLevel);

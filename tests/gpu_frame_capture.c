@@ -516,6 +516,10 @@ static bool capture_apply_profile(tCaptureContext *pContext,
     g_bSignsOnTop = pProfile->bSignsOnTop;
     g_bWireframe = pProfile->bWireframe;
     g_iCullMode = pProfile->iCullMode;
+    /* Every profile renders with the brake lights option off (the game's
+     * default); this tool never loads ROLLER.INI (InputLoadConfig is called
+     * only from the game's main, 3d.c). */
+    g_bBrakeLights = false;
     game_render_set_wireframe(g_pGameRenderer, pProfile->bWireframe);
     game_render_set_cull_mode(g_pGameRenderer, pProfile->iCullMode);
     if (RollerEd_SetOverlayState(&Overlay) != ROLLER_ED_RESULT_OK) {
