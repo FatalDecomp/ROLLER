@@ -158,6 +158,7 @@ bool  g_bWireframe       = false;
 int   g_iCullMode        = 0;
 int   g_iCRTFilterMode   = 0;
 bool  g_bSignsOnTop      = false;
+bool  g_bBrakeLights     = false;
 bool  g_bSurfaceDebugViz = false;
 bool  g_bSurfaceLog      = false;
 int   g_iSurfaceLogId    = -2;
