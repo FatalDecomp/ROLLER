@@ -400,6 +400,15 @@ void scene_render_gpu_set_viewport(SceneRendererGPU *r, int x, int y, int w, int
     r->viewportW = w; r->viewportH = h;
 }
 
+void scene_render_gpu_get_viewport_size(const SceneRendererGPU *r, int *pW, int *pH)
+{
+    /* Same defaults as the frame size in scene_render_gpu_end_frame. */
+    int w = (r && r->viewportW > 0) ? r->viewportW : 640;
+    int h = (r && r->viewportH > 0) ? r->viewportH : 400;
+    if (pW) *pW = w;
+    if (pH) *pH = h;
+}
+
 void scene_render_gpu_set_projection_reference_height(SceneRendererGPU *r,
                                                        int height)
 {

@@ -2439,6 +2439,7 @@ void updatescreen()
   int iShowRearView; // [esp+4h] [ebp-20h]
 
   game_render_begin_frame(g_pGameRenderer);
+  game_render_reset_cinema_native(g_pGameRenderer); // GPU only: no "(native)" viewport left from the previous frame
   mirror = 0;                                   // Initialize global screen state variables
   shown_panel = 0;
   screenready = -1;
@@ -2489,6 +2490,8 @@ void updatescreen()
     winx = (XMAX - ((320 * iReareaViewScrSize + 32) >> 6)) / 2;
     winy = (YMAX - ((200 * iReareaViewScrSize + 32) >> 6)) / 2;
     scr_size = iReareaViewScrSize;
+    if (g_bRenderNative)                        // "(native)": wide GPU main view, no-op in SW mode
+      game_render_begin_cinema_native(g_pGameRenderer, winh);
     draw_road(scrbuf, ViewType[0], DriveView[0], 0, 0);// Draw main forward view road to screen buffer
     if (clear_borders)                        // Clear screen borders if needed
     {
@@ -2561,6 +2564,8 @@ void updatescreen()
     winx = (XMAX - ((320 * iOriginalScrSize + 32) >> 6)) / 2;
     winy = (YMAX - ((200 * iOriginalScrSize + 32) >> 6)) / 2;
     scr_size = iOriginalScrSize;
+    if (g_bRenderNative)                        // "(native)": wide GPU main view, no-op in SW mode
+      game_render_begin_cinema_native(g_pGameRenderer, winh);
     draw_road(scrbuf, ViewType[0], DriveView[0], 0, 0);
     iMirrorXOffset = (winw - iMirrorWinWidth - 1) / 2;
     // Calculate vertical offset for rear view mirror position  

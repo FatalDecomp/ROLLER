@@ -405,6 +405,20 @@ void game_render_composite_mirror_pass(GameRenderer *renderer,
     float ww = (float)winw, wh = (float)winh;
     if (ww <= 0.0f || wh <= 0.0f) return;
 
+    /* screenX/Y/W/H are pixels of the winw x winh frame. When the GPU frame
+     * is wider than that frame's aspect ("(native)": 3d.c widens the viewport
+     * before the main draw_road), the HUD pass draws the XMAX x YMAX HUD into
+     * the centred area of the HUD's aspect (scene_render_gpu_end_frame,
+     * Pass 2); winw x winh has that same 8:5 aspect at every window size
+     * 3d.c sets. fSqueezeX maps NDC x into that area, so the picture keeps
+     * its size and place relative to the HUD. Otherwise it is 1 and the NDC
+     * values are the plain frame mapping. */
+    int iFrameW, iFrameH;
+    scene_render_gpu_get_viewport_size(renderer->gpu, &iFrameW, &iFrameH);
+    float fSqueezeX = 1.0f;
+    if ((long long)iFrameW * winh > (long long)winw * iFrameH)
+        fSqueezeX = (ww * (float)iFrameH) / (wh * (float)iFrameW);
+
     scene_render_gpu_set_particle_ndcz(renderer->gpu, 0.0f);
 
     /* Border: flat quad slightly larger than the picture, drawn first so the
@@ -412,7 +426,8 @@ void game_render_composite_mirror_pass(GameRenderer *renderer,
     const int kBorder = 2;
     float bl = (float)(screenX - kBorder), br = (float)(screenX + screenW + kBorder);
     float bt = (float)(screenY - kBorder), bb = (float)(screenY + screenH + kBorder);
-    float bx[4] = { br/ww*2.0f-1.0f, bl/ww*2.0f-1.0f, bl/ww*2.0f-1.0f, br/ww*2.0f-1.0f };
+    float bx[4] = { (br/ww*2.0f-1.0f) * fSqueezeX, (bl/ww*2.0f-1.0f) * fSqueezeX,
+                    (bl/ww*2.0f-1.0f) * fSqueezeX, (br/ww*2.0f-1.0f) * fSqueezeX };
     float by[4] = { 1.0f-bt/wh*2.0f, 1.0f-bt/wh*2.0f, 1.0f-bb/wh*2.0f, 1.0f-bb/wh*2.0f };
     const tColor *bc = &palette[borderColorIdx & 0xFF];
     scene_render_gpu_screen_quad_flat(renderer->gpu, bx, by,
@@ -433,7 +448,7 @@ void game_render_composite_mirror_pass(GameRenderer *renderer,
     }
     float ndcX[4], ndcY[4];
     for (int i = 0; i < 4; i++) {
-        ndcX[i] = px[i]/ww*2.0f - 1.0f;
+        ndcX[i] = (px[i]/ww*2.0f - 1.0f) * fSqueezeX;
         ndcY[i] = 1.0f - py[i]/wh*2.0f;
     }
     scene_render_gpu_screen_quad_textured(renderer->gpu, ndcX, ndcY, tex, 1.0f, 1.0f, 1.0f, 1.0f);

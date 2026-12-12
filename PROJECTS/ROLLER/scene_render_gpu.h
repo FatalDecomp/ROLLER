@@ -53,6 +53,10 @@ void scene_render_gpu_discard_queued(SceneRendererGPU *r);
 
 void scene_render_gpu_set_viewport(SceneRendererGPU *r,
                                    int x, int y, int w, int h);
+/* Logical size of the frame being queued: the viewport set above, or 640x400
+ * for a side that is 0 (the default the end of the frame uses). */
+void scene_render_gpu_get_viewport_size(const SceneRendererGPU *r,
+                                        int *pW, int *pH);
 /* Keeps the legacy camera projection tied to a logical render height while
  * rasterizing into an independently sized physical viewport. Zero disables
  * the override and preserves normal game viewport behavior. */
