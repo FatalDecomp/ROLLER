@@ -16,6 +16,8 @@
 #include "function.h"    /* getbankz() */
 #include "loadtrak.h"    /* TrackInfo[], tTrackInfo — shoulder widths, surface types, roof height */
 #include "car_mesh_gpu.h" /* car_mesh_gpu_build_body(), CarMeshGpuVertex */
+#include "car_light_masks.h" /* lit atlas texels (brake lights) */
+#include "car_lights.h"   /* car_lights_brake_on() */
 
 #include <SDL3/SDL.h>
 #include <stdlib.h>
@@ -61,6 +63,19 @@ typedef struct {
      * test car (E3A-S6) reuses one slot for every design the user picks, and
      * without this the mesh stayed whichever design was chosen first. */
     int             designIdx;
+    /* The palette the atlas was converted with, so a lit copy differs from
+     * the atlas only in its light texels. */
+    tColor          atlasPalette[256];
+    /* Copies of the atlas with recoloured light texels (brake lights, an
+     * option; one per eCarLightVariant: brake, idle): built on first use while
+     * the option is on, released with the atlas and when the option is off.
+     * Tried: built, or found to have no lights; not tried again until
+     * released. */
+    SDL_GPUTexture *lightAtlas[CAR_LIGHT_VARIANT_COUNT];
+    bool            lightAtlasTried[CAR_LIGHT_VARIANT_COUNT];
+    /* The strengths the copies above were built with; a settings change
+     * releases them (car_body_atlas). */
+    tCarLightStrength lightStrength;
 } GRHWCarMesh;
 
 /* View-depth span of one car's drawn body in the view being queued. Recorded
@@ -198,9 +213,11 @@ static bool ensure_tag_label_texture(SDL_GPUDevice *device, const char *label,
 /* ==========================================================================
  * Car texture atlas
  * ========================================================================== */
-static SDL_GPUTexture *build_car_atlas(SDL_GPUDevice *dev, int carIdx,
-                                        const tColor *pal,
-                                        int *outNumTiles, int *outAtlasH)
+/* The car's 8-bit texture as an RGBA atlas (malloc'd; NULL when the car has
+ * no texture). *outTexData receives the 8-bit texture it was converted from. */
+static uint8 *build_car_atlas_rgba(int carIdx, const tColor *pal,
+                                   const uint8 **outTexData,
+                                   int *outNumTiles, int *outAtlasH)
 {
     int texSlot = car_texmap[carIdx];
     if (texSlot <= 0) return NULL;
@@ -236,11 +253,123 @@ static SDL_GPUTexture *build_car_atlas(SDL_GPUDevice *dev, int carIdx,
         rgba[off] = rgba[off+1] = rgba[off+2] = rgba[off+3] = 255;
     }
 
-    SDL_GPUTexture *tex = scene_render_gpu_upload_rgba(dev, rgba, atlasW, atlasH, false);
+    if (outTexData)  *outTexData  = texData;
+    if (outNumTiles) *outNumTiles = nTiles;
+    if (outAtlasH)   *outAtlasH  = atlasH;
+    return rgba;
+}
+
+static SDL_GPUTexture *build_car_atlas(SDL_GPUDevice *dev, int carIdx,
+                                        const tColor *pal,
+                                        int *outNumTiles, int *outAtlasH)
+{
+    int nTiles = 0, atlasH = 0;
+    uint8 *rgba = build_car_atlas_rgba(carIdx, pal, NULL, &nTiles, &atlasH);
+    if (!rgba) return NULL;
+
+    SDL_GPUTexture *tex = scene_render_gpu_upload_rgba(dev, rgba, 256, atlasH, false);
     free(rgba);
     if (outNumTiles) *outNumTiles = nTiles;
     if (outAtlasH)   *outAtlasH  = atlasH;
     return tex;
+}
+
+static void release_car_light_atlas(SDL_GPUDevice *dev, GRHWCarMesh *mesh, int v)
+{
+    if (mesh->lightAtlas[v]) {
+        SDL_ReleaseGPUTexture(dev, mesh->lightAtlas[v]);
+        mesh->lightAtlas[v] = NULL;
+    }
+    mesh->lightAtlasTried[v] = false;
+}
+
+static void release_car_light_atlases(SDL_GPUDevice *dev, GRHWCarMesh *mesh)
+{
+    for (int v = 0; v < CAR_LIGHT_VARIANT_COUNT; v++)
+        release_car_light_atlas(dev, mesh, v);
+}
+
+/* Strengths of the light variants: the player's settings (roller.h,
+ * defaults CAR_LIGHT_IDLE_SCALE and CAR_LIGHT_LIT_BOOST). */
+static void car_light_strength(tCarLightStrength *strength)
+{
+    strength->fIdleScale = g_fBrakeLightIdleDim;
+    strength->fLitBoost  = g_fBrakeLightBoost;
+}
+
+/* The copy of a car's atlas for one light variant: the same conversion with
+ * the same palette as mesh->atlas, then the light texels of the car's texture
+ * file recoloured (car_light_masks.c). Built once; NULL when the texture file
+ * has no lights (the formula car) or in the half-resolution texture layout,
+ * which this atlas code does not address. */
+static SDL_GPUTexture *car_light_atlas(SDL_GPUDevice *dev, int carIdx,
+                                       GRHWCarMesh *mesh, eCarLightVariant variant)
+{
+    if (mesh->lightAtlas[variant] || mesh->lightAtlasTried[variant])
+        return mesh->lightAtlas[variant];
+    mesh->lightAtlasTried[variant] = true;
+    if (gfx_size != 0) return NULL;
+
+    int designIdx = mesh->designIdx;
+    if (designIdx < 0 || designIdx > CAR_DESIGN_DEATH) return NULL;
+    const tCarLightMask *mask = car_light_mask(variant, (int)CarDesigns[designIdx].carType,
+                                               mesh->advancedCars);
+    if (!mask) return NULL;
+
+    const uint8 *texData = NULL;
+    int nTiles = 0, atlasH = 0;
+    uint8 *rgba = build_car_atlas_rgba(carIdx, mesh->atlasPalette, &texData, &nTiles, &atlasH);
+    if (!rgba) return NULL;
+    int changed = car_light_apply(mask, variant, &mesh->lightStrength, texData, nTiles,
+                                  mesh->atlasPalette, rgba, 256);
+    SDL_GPUTexture *tex = changed > 0
+        ? scene_render_gpu_upload_rgba(dev, rgba, 256, atlasH, false) : NULL;
+    free(rgba);
+    mesh->lightAtlas[variant] = tex;
+    return tex;
+}
+
+/* The atlas the car body is drawn with (car_lights.c decides the states).
+ *  - Both options off: always mesh->atlas; all light copies are released.
+ *  - Hazard lights on, a damaged car in the ON phase of the blink: the hazard
+ *    copy (it wins over the brake state for that phase).
+ *  - Brake lights on: the brake copy while the car is braking, else the idle
+ *    copy with dimmed lights, so a lit light stands out against the car's own
+ *    unlit state.
+ *  - Otherwise, or when the car has no lights: mesh->atlas.
+ * The copies of an option that is off are released. */
+static SDL_GPUTexture *car_body_atlas(GameRendererHardware *r, int carIdx, GRHWCarMesh *mesh)
+{
+    if (!g_bHazardLights)
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_HAZARD);
+    if (!g_bBrakeLights) {
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_BRAKE);
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_IDLE);
+    }
+    if (!g_bBrakeLights && !g_bHazardLights)
+        return mesh->atlas;
+
+    if (g_bHazardLights && car_lights_hazard_on(carIdx)) {
+        SDL_GPUTexture *hazard = car_light_atlas(r->device, carIdx, mesh, CAR_LIGHT_VARIANT_HAZARD);
+        if (hazard) return hazard;
+    }
+    if (!g_bBrakeLights)
+        return mesh->atlas;
+
+    /* A changed strength setting: rebuild the brake and idle copies with the
+     * new values (the hazard colour does not depend on them). */
+    tCarLightStrength strength;
+    car_light_strength(&strength);
+    if (strength.fIdleScale != mesh->lightStrength.fIdleScale ||
+        strength.fLitBoost != mesh->lightStrength.fLitBoost) {
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_BRAKE);
+        release_car_light_atlas(r->device, mesh, CAR_LIGHT_VARIANT_IDLE);
+        mesh->lightStrength = strength;
+    }
+    eCarLightVariant variant = car_lights_brake_on(carIdx) ? CAR_LIGHT_VARIANT_BRAKE
+                                                           : CAR_LIGHT_VARIANT_IDLE;
+    SDL_GPUTexture *lights = car_light_atlas(r->device, carIdx, mesh, variant);
+    return lights ? lights : mesh->atlas;
 }
 
 /* Shadow footprint in car space: same X extents as the hitbox but narrower in
@@ -266,6 +395,7 @@ static bool build_car_mesh(SDL_GPUDevice *dev, int carIdx,
                             const tColor *pal, GRHWCarMesh *out)
 {
     int numTiles = 0, atlasH = 0;
+    memcpy(out->atlasPalette, pal, sizeof(out->atlasPalette));
     out->atlas = build_car_atlas(dev, carIdx, pal, &numTiles, &atlasH);
     CarMeshGpuAtlas atlasInfo = car_mesh_gpu_atlas(out->atlas != NULL, numTiles, atlasH);
 
@@ -1448,6 +1578,7 @@ void game_render_hw_destroy(GameRendererHardware *r)
             if (m->vertexBufs[f]) SDL_ReleaseGPUBuffer(r->device, m->vertexBufs[f]);
         if (m->indexBuf)  SDL_ReleaseGPUBuffer(r->device, m->indexBuf);
         if (m->atlas)     SDL_ReleaseGPUTexture(r->device, m->atlas);
+        release_car_light_atlases(r->device, m);
     }
     for (int i = 0; i < GAME_RENDER_HW_NUM_CARS; i++) {
         if (s_tagLabelCache[i].tex) SDL_ReleaseGPUTexture(r->device, s_tagLabelCache[i].tex);
@@ -1482,6 +1613,7 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         }
         if (mesh->indexBuf)  { SDL_ReleaseGPUBuffer(r->device, mesh->indexBuf);  mesh->indexBuf  = NULL; }
         if (mesh->atlas)     { SDL_ReleaseGPUTexture(r->device, mesh->atlas);    mesh->atlas      = NULL; }
+        release_car_light_atlases(r->device, mesh);
         mesh->built = false;
     }
     if (!mesh->built) {
@@ -1497,6 +1629,8 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
     int animFrame = (options && options->anim_frame >= 0 && options->anim_frame < GRHW_ANIM_FRAMES)
                     ? options->anim_frame : 0;
     SDL_GPUBuffer *vertBuf = mesh->vertexBufs[animFrame];
+    /* The body's texture; the shadows keep mesh->atlas (white texel only). */
+    SDL_GPUTexture *bodyAtlas = car_body_atlas(r, carIdx, mesh);
 
     float vp[16], M[16], mvp[16];
     scene_render_gpu_build_vp(scene, vp);
@@ -1541,7 +1675,7 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         float bodyPull = car_sink_pull(&ground, designIdx, M, vp);
         apply_sink_pull(mvp, bodyPull);
         scene_render_gpu_queue_car_draw(scene,
-            vertBuf, mesh->indexBuf, mesh->atlas,
+            vertBuf, mesh->indexBuf, bodyAtlas,
             0, mesh->bodyIndexCount, mvp);
         record_smoke_span(&r->smokeSpan[carIdx], designIdx, Mcar_chunk, vp, bodyPull);
 
@@ -1572,7 +1706,7 @@ void game_render_hw_draw_car(GameRendererHardware       *r,
         /* Body: no chunk transform (Car.pos is world-space when airborne) */
         mat4_mul(mvp, vp, M);
         scene_render_gpu_queue_car_draw(scene,
-            vertBuf, mesh->indexBuf, mesh->atlas,
+            vertBuf, mesh->indexBuf, bodyAtlas,
             0, mesh->bodyIndexCount, mvp);
         record_smoke_span(&r->smokeSpan[carIdx], designIdx, M, vp, 0.0f);
 

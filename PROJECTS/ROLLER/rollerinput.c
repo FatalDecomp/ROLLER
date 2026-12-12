@@ -14,6 +14,7 @@
 #include "loadtrak.h"
 #include "menu_render.h"
 #include "roller.h"
+#include "car_light_masks.h"   /* CAR_LIGHT_IDLE_SCALE, CAR_LIGHT_LIT_BOOST */
 #if defined(IS_WASM)
 #include "web_gamepad_axis.h"
 #endif
@@ -2952,6 +2953,21 @@ static int InputParseBoolSetting(const char *szValue, bool *pbOut)
   return 0;
 }
 
+/* A slider value from ROLLER.INI: NaN gives fDefault; then clamped to
+ * [fMin, fMax] and snapped to the slider's step. */
+static float InputParseSliderSetting(const char *szValue, float fDefault,
+                                     float fMin, float fMax, float fStep)
+{
+  float fValue = (float)atof(szValue);
+  if (isnan(fValue))
+    fValue = fDefault;
+  if (fValue < fMin)
+    fValue = fMin;
+  if (fValue > fMax)
+    fValue = fMax;
+  return roundf(fValue / fStep) * fStep;
+}
+
 //-------------------------------------------------------------------------------------------------
 
 static void InputApplyMusicSource(int iUseCD)
@@ -3338,6 +3354,32 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
     if (!InputParseBoolSetting(szValue, &bValue))
       return 0;
     g_bEmulateSoftwareTrackBorders = bValue;
+    return 1;
+  }
+
+  if (InputStringEqualsNoCase(szName, "BrakeLights")) {
+    if (!InputParseBoolSetting(szValue, &bValue))
+      return 0;
+    g_bBrakeLights = bValue;
+    return 1;
+  }
+
+  if (InputStringEqualsNoCase(szName, "HazardLights")) {
+    if (!InputParseBoolSetting(szValue, &bValue))
+      return 0;
+    g_bHazardLights = bValue;
+    return 1;
+  }
+
+  if (InputStringEqualsNoCase(szName, "BrakeLightIdleDim")) {
+    g_fBrakeLightIdleDim = InputParseSliderSetting(szValue, CAR_LIGHT_IDLE_SCALE,
+        BRAKE_LIGHT_IDLE_DIM_MIN, BRAKE_LIGHT_IDLE_DIM_MAX, BRAKE_LIGHT_IDLE_DIM_STEP);
+    return 1;
+  }
+
+  if (InputStringEqualsNoCase(szName, "BrakeLightBoost")) {
+    g_fBrakeLightBoost = InputParseSliderSetting(szValue, CAR_LIGHT_LIT_BOOST,
+        BRAKE_LIGHT_BOOST_MIN, BRAKE_LIGHT_BOOST_MAX, BRAKE_LIGHT_BOOST_STEP);
     return 1;
   }
 
@@ -3876,6 +3918,10 @@ void InputSaveConfig(void)
           g_iAntiAliasing == 1 ? "2x" : "Off");
   fprintf(fp, "Vsync=%s\n", g_bVsync ? "On" : "Off");
   fprintf(fp, "EmulateSoftwareTrackBorders=%s\n", g_bEmulateSoftwareTrackBorders ? "On" : "Off");
+  fprintf(fp, "BrakeLights=%s\n", g_bBrakeLights ? "On" : "Off");
+  fprintf(fp, "BrakeLightIdleDim=%.2f\n", g_fBrakeLightIdleDim);
+  fprintf(fp, "BrakeLightBoost=%.1f\n", g_fBrakeLightBoost);
+  fprintf(fp, "HazardLights=%s\n", g_bHazardLights ? "On" : "Off");
   fprintf(fp, "ShowCarOnExplosion=%s\n", g_bShowCarOnExplosion ? "On" : "Off");
   fprintf(fp, "BrazilianMayte=%s\n", g_bBrazilianMayte ? "On" : "Off");
   fprintf(fp, "CRTFilter=%s\n",   g_iCRTFilterMode == 1 ? "VGA" :

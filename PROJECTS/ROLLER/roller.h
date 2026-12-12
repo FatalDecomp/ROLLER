@@ -48,6 +48,16 @@ extern bool  g_bWireframe;       /* wireframe rendering */
 extern int   g_iCullMode;        /* 0=default, 1=none, 2=back, 3=front — debug only, not saved */
 extern int   g_iCRTFilterMode;  /* CRT post-process: 0=Off (default) 1=VGA fake double-scan 2=Hyllian scanline+mask */
 extern bool  g_bSignsOnTop;     /* signs use COMPARE_ALWAYS depth (always on top); false = depth-tested */
+extern bool  g_bBrakeLights;    /* GPU only: brighter tail lights on braking cars (car_lights.c); default off */
+extern bool  g_bHazardLights;   /* GPU only: blinking amber tail lights on badly damaged cars (car_lights.c); default off */
+extern float g_fBrakeLightIdleDim; /* GPU brake lights: unlit light brightness factor; default CAR_LIGHT_IDLE_SCALE (car_light_masks.h) */
+#define BRAKE_LIGHT_IDLE_DIM_MIN  0.0f
+#define BRAKE_LIGHT_IDLE_DIM_MAX  1.0f
+#define BRAKE_LIGHT_IDLE_DIM_STEP 0.05f
+extern float g_fBrakeLightBoost;   /* GPU brake lights: lit light heat toward white; default CAR_LIGHT_LIT_BOOST (car_light_masks.h) */
+#define BRAKE_LIGHT_BOOST_MIN  0.0f
+#define BRAKE_LIGHT_BOOST_MAX  3.0f
+#define BRAKE_LIGHT_BOOST_STEP 0.1f
 extern bool  g_bSurfaceDebugViz; /* draw surface-type + flag labels on each quad */
 extern bool  g_bSurfaceLog;      /* enable pair UV SDL_Log (not saved to INI) */
 extern int   g_iSurfaceLogId;    /* -2=disabled(empty), -1=all, >=0=specific surfIdx (not saved) */
