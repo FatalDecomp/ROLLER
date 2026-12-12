@@ -47,6 +47,7 @@ KEEP|PROJECTS/ROLLER/scene_render_gpu_uv.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_quads.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_particles.c
 KEEP|PROJECTS/ROLLER/scene_render_gpu_passes.c
+KEEP|PROJECTS/ROLLER/scene_render_gpu_hud_panel.c
 KEEP|PROJECTS/ROLLER/scene_render_software.c
 KEEP|PROJECTS/ROLLER/game_render.c
 KEEP|PROJECTS/ROLLER/game_render_hardware.c

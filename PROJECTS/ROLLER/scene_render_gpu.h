@@ -53,6 +53,10 @@ void scene_render_gpu_discard_queued(SceneRendererGPU *r);
 
 void scene_render_gpu_set_viewport(SceneRendererGPU *r,
                                    int x, int y, int w, int h);
+/* Logical size of the frame being queued: the viewport set above, or 640x400
+ * for a side that is 0 (the default the end of the frame uses). */
+void scene_render_gpu_get_viewport_size(const SceneRendererGPU *r,
+                                        int *pW, int *pH);
 /* Keeps the legacy camera projection tied to a logical render height while
  * rasterizing into an independently sized physical viewport. Zero disables
  * the override and preserves normal game viewport behavior. */
@@ -165,6 +169,13 @@ void scene_render_gpu_set_msaa(SceneRendererGPU *r, int level);
 
 void scene_render_gpu_set_hud_buffer(SceneRendererGPU *r,
                                      uint8 *buf, int w, int h);
+/* "HUD to screen edges": the race panel's own HUD layer for this frame, the
+ * same size as the HUD buffer, or NULL when the panel is in the HUD buffer.
+ * Call after scene_render_gpu_set_hud_buffer, before end_frame. */
+void scene_render_gpu_set_hud_panel_buffer(SceneRendererGPU *r, const uint8 *buf);
+/* The minimap's own layer, drawn on top of the panel layer; same size, NULL
+ * when the minimap is in the panel layer or the HUD buffer. */
+void scene_render_gpu_set_hud_minimap_buffer(SceneRendererGPU *r, const uint8 *buf);
 void scene_render_gpu_set_split_screen(SceneRendererGPU *r, bool split);
 
 void texture_uv_map_reset(void);

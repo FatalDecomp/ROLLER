@@ -131,6 +131,7 @@ set(ROLLER_GAME_NATIVE_SOURCES
     PROJECTS/ROLLER/scene_render_gpu_quads.c
     PROJECTS/ROLLER/scene_render_gpu_particles.c
     PROJECTS/ROLLER/scene_render_gpu_passes.c
+    PROJECTS/ROLLER/scene_render_gpu_hud_panel.c
     PROJECTS/ROLLER/rollercomms.c)
 
 set(ROLLER_GAME_WEB_SOURCES

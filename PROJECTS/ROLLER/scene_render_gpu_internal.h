@@ -152,6 +152,16 @@ typedef struct {
     int texParticleQuadsRangeLimit;  /* SCENE_GPU_MAX_TEX_RANGES */
 } SceneGPUCapacityDrops;
 
+/* One extra HUD layer ("HUD to screen edges", scene_render_gpu_hud_panel.c):
+ * an indexed buffer of hudSrcW x hudSrcH set for the frame (NULL when the
+ * layer is not drawn) and its RGBA texture. */
+typedef struct {
+    const uint8             *srcBuf;
+    SDL_GPUTexture          *tex;
+    SDL_GPUTransferBuffer   *xfer;
+    int                      texW, texH;
+} SceneGPUHudLayer;
+
 /* --------------------------------------------------------------------------
  * Main renderer struct
  * -------------------------------------------------------------------------- */
@@ -281,6 +291,12 @@ struct SceneRendererGPU {
     /* Updated from game_render.c each frame before end_frame. */
     uint8 *hudSrcBuf;
     int    hudSrcW, hudSrcH;
+
+    /* "HUD to screen edges" layers (scene_render_gpu_hud_panel.c), set from
+     * game_render.c only on frames that drew into them: the race panel, and
+     * the minimap on top of it (drawn after the panel, before the main HUD). */
+    SceneGPUHudLayer         hudPanel;
+    SceneGPUHudLayer         hudMinimap;
 
     bool splitScreen; /* when true, HUD pass is scissored to left half only */
 
@@ -644,5 +660,26 @@ void scene_gpu_compute_uv_gen(SceneRendererGPU *r, const SceneRenderVertex verts
                               int surfaceFlags, SceneTextureHandle texture, int surfIdx,
                               bool flipH, float uMaxN, float vMaxN,
                               float cu[4], float cv[4], SceneGPUUVDiag *diag);
+
+/* --------------------------------------------------------------------------
+ * HUD panel layer (scene_render_gpu_hud_panel.c)
+ * -------------------------------------------------------------------------- */
+
+/* Uploads the panel and minimap layers (hudPanel.srcBuf into hudPanel.tex,
+ * hudMinimap.srcBuf into hudMinimap.tex). *pDrawPanel and *pDrawMinimap are
+ * true for each layer that is to be drawn this frame. Returns false only when
+ * a copy pass could not be begun; the caller then drops the frame as for the
+ * main HUD upload. */
+bool scene_gpu_hud_panel_upload(SceneRendererGPU *r, bool *pDrawPanel, bool *pDrawMinimap);
+
+/* Draws the layers that were uploaded, the panel in bands and the minimap
+ * whole with the left group, in the HUD render pass with the HUD pipeline
+ * bound. Leaves the viewport at *pHudVp and the scissor at the whole target. */
+void scene_gpu_hud_panel_draw(SceneRendererGPU *r, SDL_GPURenderPass *hrp,
+                              const SDL_GPUViewport *pHudVp,
+                              int renderW, int renderH,
+                              bool drawPanel, bool drawMinimap);
+
+void scene_gpu_hud_panel_release(SceneRendererGPU *r);
 
 #endif /* SCENE_RENDER_GPU_INTERNAL_H */

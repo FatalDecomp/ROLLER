@@ -1381,7 +1381,7 @@ void test_panel(uint8 *pScrBuf, int iPlayerCarIdx)
       prt_string(rev_vga[1], buffer, 2, winh - 12);
     }
   }
-  showmap(byScreenPtr, iCarIndex_1);            // Finally render the minimap overlay
+  showmap(game_render_hud_minimap_target(g_pGameRenderer, byScreenPtr), iCarIndex_1);// Finally render the minimap overlay (byScreenPtr unless GPU "HUD to screen edges")
 }
 
 //-------------------------------------------------------------------------------------------------

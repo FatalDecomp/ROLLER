@@ -144,6 +144,27 @@ void game_render_composite_cinema_view(GameRenderer *renderer,
 void game_render_begin_cinema_native(GameRenderer *renderer, int refWinH);
 void game_render_reset_cinema_native(GameRenderer *renderer);
 
+// "HUD to screen edges" (g_bHudEdges, GPU only): the race panel (test_panel)
+// is drawn into its own HUD layer, which the GPU HUD pass places in bands at
+// the window edges. 3d.c game_copypic passes the panel's target through
+// hud_panel_begin and calls hud_panel_end after the panel.
+// hud_panel_begin returns pMain unchanged, with no other effect, unless the
+// layer is active this frame: GPU mode, g_bHudEdges and g_bRenderNative on,
+// no split view, pMain == scrbuf at the full XMAX x YMAX window, and a GPU
+// frame wider than XMAX:YMAX. When active it clears the layer buffer, points
+// screen_pointer at it and returns it; hud_panel_end puts screen_pointer back.
+uint8 *game_render_hud_panel_begin(GameRenderer *renderer, uint8 *pMain);
+void game_render_hud_panel_end(GameRenderer *renderer);
+
+// The minimap (func2.c test_panel, last call: function.c showmap) is a layer of
+// its own on top of the panel layer, so that the whole outline moves with the
+// left group wherever it extends. minimap_target returns pPanel unchanged, with
+// no other effect, unless pPanel is the panel layer's buffer between
+// hud_panel_begin and hud_panel_end; then it clears the minimap layer buffer
+// and returns it. Nothing to put back: showmap writes only through the pointer
+// it is given.
+uint8 *game_render_hud_minimap_target(GameRenderer *renderer, uint8 *pPanel);
+
 // 2-player split screen: each player's queued draws (game_render_draw_car/
 // quad_world/etc, called with that player's own camera/projection already
 // set via draw_road) render into their own offscreen slot instead of sharing

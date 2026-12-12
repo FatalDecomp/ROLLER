@@ -1151,6 +1151,16 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
         r->hudPixelCount = hw * hh;
     }
 
+    /* "HUD to screen edges" panel and minimap layers; each is set only on
+     * frames that drew into it (scene_render_gpu_hud_panel.c). */
+    bool drawHudPanel = false;
+    bool drawHudMinimap = false;
+    if (drawHUD && !scene_gpu_hud_panel_upload(r, &drawHudPanel, &drawHudMinimap)) {
+        note_gpu_frame_failure(r, "HUD panel copy pass", "frame dropped");
+        scene_render_gpu_cancel_frame(r);
+        return false;
+    }
+
     Uint64 tHudUpload = SDL_GetTicksNS();
     r->hudUploadNs = tHudUpload - tVertexUpload;
 
@@ -1585,12 +1595,23 @@ static bool scene_render_gpu_end_frame_internal(SceneRendererGPU *r,
                 hudVp.x = ((float)renderW - hudVp.w) * 0.5f;
             }
         }
+        /* With a layer drawn the HUD starts on a whole pixel, so the layer's
+         * bands and the main HUD sample the same texels
+         * (scene_gpu_hud_panel_draw). */
+        if (drawHudPanel || drawHudMinimap)
+            hudVp.x = floorf(hudVp.x);
         SDL_SetGPUViewport(hrp, &hudVp);
         if (r->splitScreen) {
             SDL_Rect scissor = { .x = 0, .y = 0, .w = renderW / 2, .h = renderH };
             SDL_SetGPUScissor(hrp, &scissor);
         }
         SDL_BindGPUGraphicsPipeline(hrp, r->hudPipeline);
+        /* The race panel's own layer and the minimap's ("HUD to screen
+         * edges") first, so the main HUD below stays on top of them as with
+         * one HUD buffer. */
+        if (drawHudPanel || drawHudMinimap)
+            scene_gpu_hud_panel_draw(r, hrp, &hudVp, renderW, renderH,
+                                     drawHudPanel, drawHudMinimap);
         struct { float vigStrength; float _pad[3]; } hpu = { r->vigStrength, {0} };
         SDL_PushGPUFragmentUniformData(r->cmdBuf, 0, &hpu, sizeof(hpu));
         SDL_GPUBufferBinding hvbb = {.buffer = r->hudVertBuf};
