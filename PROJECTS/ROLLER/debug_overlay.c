@@ -1537,6 +1537,21 @@ static void DrawDisplayFolder(DebugOverlay *pOverlay, bool bGPU) {
   }
   DisableRowsEnd(pCtx, bNoGPU);
 
+  /* Only with the hardware renderer and a "(native)" render scale: the
+   * left and right HUD panel groups move to the window edges when the
+   * window is wider than the 8:5 HUD (game_render_hud_edges_active). */
+  {
+    const bool bNoHudEdges = bNoGPU || !g_bRenderNative;
+    DisableRowsBegin(pCtx, bNoHudEdges);
+    nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 1);
+    int bHudEdges = (int)g_bHudEdges;
+    if (nk_checkbox_label(pCtx, "HUD to screen edges", &bHudEdges)) {
+      g_bHudEdges = (bool)bHudEdges;
+      InputSaveConfig();
+    }
+    DisableRowsEnd(pCtx, bNoHudEdges);
+  }
+
   {
     static const char *apszCRTFilterModes[] = { "Off", "VGA", "Hyllian" };
     nk_layout_row_dynamic(pCtx, DEBUG_ROW_H, 2);
@@ -2019,6 +2034,7 @@ static void DrawDebugToolsFolder(DebugOverlay *pOverlay, bool bGPU) {
 static void ResetGraphicsSettings(void) {
   g_fRenderScale    = 1.0f;  g_iAntiAliasing   = 0;
   g_bRenderNative   = false;
+  g_bHudEdges       = false;
   g_iAnisotropyLevel= 3;     g_iTextureFilter  = 0;
   g_bTrilinear      = true;  g_fLodBias        = -4.0f;
   g_fFogStart       = 0.0f;  g_fFogDensity     = 0.0f;

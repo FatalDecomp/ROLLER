@@ -5304,7 +5304,8 @@ void game_copypic(uint8 *pSrc, uint8 *pDest, int iCarIdx)
   DRAW_EFFECTS_AND_PANEL:
     draw_smoke(pSrc, iCarIdx);
     if (replaytype != 2 && (textures_off & 0x20) == 0)
-      test_panel(pSrc, iCarIdx);
+      test_panel(game_render_hud_panel_begin(g_pGameRenderer, pSrc), iCarIdx); // pSrc unless GPU "HUD to screen edges"
+    game_render_hud_panel_end(g_pGameRenderer);
     goto RENDER_UI_ELEMENTS;
   }
 HANDLE_SPECIAL_MODES:

@@ -8,7 +8,8 @@
 #include "drawtrk3.h"
 #include "sound.h"
 #include "car.h"
-#include "roller.h"    /* g_fMirrorViewScale */
+#include "polyf.h"     /* POLYFLAT for the HUD panel layer's pause darkening */
+#include "roller.h"    /* g_fMirrorViewScale, g_bHudEdges, g_bRenderNative */
 #include "menu_render.h"
 
 #include <stdlib.h>
@@ -39,6 +40,12 @@ struct GameRenderer {
     bool forceGpuLoad;  /* always upload textures to GPU even in SW mode (set for intro) */
     int  activeViewSlot; /* which secondary-view slot (0=P1, 1=P2) is currently being
                           * queued in 2-player mode -- see game_render_set_active_view_slot */
+    uint8 *hudPanelBuf;          /* "HUD to screen edges" panel layer, SCRBUF_MAX_PIXELS bytes */
+    bool   hudPanelUsed;         /* the panel was drawn into hudPanelBuf this frame */
+    bool   hudPanelRedirected;   /* between hud_panel_begin and hud_panel_end */
+    uint8 *hudPanelSavedScreen;  /* screen_pointer before hud_panel_begin */
+    uint8 *hudMinimapBuf;        /* minimap layer on top of the panel layer, SCRBUF_MAX_PIXELS bytes */
+    bool   hudMinimapUsed;       /* showmap drew into hudMinimapBuf this frame */
 };
 
 static TextureHandle game_render_texture_handle_from_index(int tex_idx) {
@@ -93,6 +100,8 @@ void game_render_destroy(GameRenderer *renderer) {
 #endif
     scene_render_destroy(renderer->scene);
     game_render_sw_destroy(renderer->sw);
+    free(renderer->hudPanelBuf);
+    free(renderer->hudMinimapBuf);
     free(renderer);
 }
 
@@ -271,6 +280,8 @@ void game_render_begin_frame(GameRenderer *renderer) {
          * SCRBUF_MAX_PIXELS) and cheap (a quarter-megabyte memset). */
         if (scrbuf)
             memset(scrbuf, 0, SCRBUF_MAX_PIXELS);
+        renderer->hudPanelUsed = false;
+        renderer->hudMinimapUsed = false;
         scene_render_gpu_begin_frame(renderer->gpu);
     }
 #endif
@@ -306,6 +317,14 @@ void game_render_end_frame(GameRenderer *renderer) {
                                         scrbuf,
                                         iHudW,
                                         iHudH);
+        /* Same size and stride as scrbuf: the panel wrote into it with the
+         * same winw (== XMAX) that it would have used for scrbuf. */
+        scene_render_gpu_set_hud_panel_buffer(renderer->gpu,
+                                              renderer->hudPanelUsed ? renderer->hudPanelBuf : NULL);
+        scene_render_gpu_set_hud_minimap_buffer(renderer->gpu,
+                                                renderer->hudMinimapUsed ? renderer->hudMinimapBuf : NULL);
+        renderer->hudPanelUsed = false;
+        renderer->hudMinimapUsed = false;
         scene_render_gpu_end_frame(renderer->gpu);
     }
 #endif
@@ -586,6 +605,59 @@ void game_render_reset_cinema_native(GameRenderer *renderer) {
         scene_render_gpu_set_viewport(renderer->gpu, 0, 0, 0, 0);
 }
 
+/* See game_render.h. The panel (func2.c test_panel and showmap) writes only
+ * through the pointer it is given and through screen_pointer (prt_letter,
+ * screen_put_pixel_clipped), so redirecting both moves all of it into the
+ * layer; nothing in it writes the global scrbuf. The conditions keep the
+ * layer to the single-player frame at full window size: the 2P halves
+ * (winh YMAX/2 - 2), the CINEMA letterbox (winh YMAX/2) and shrunk windows
+ * ('-' key) have winw or winh below XMAX/YMAX, and the 2P full-frame
+ * game_copypic call draws no panel (time_shown is set, 3d.c). */
+uint8 *game_render_hud_panel_begin(GameRenderer *renderer, uint8 *pMain) {
+    if (!renderer || renderer->mode != GAME_RENDER_GPU || !renderer->gpu) return pMain;
+    if (!g_bHudEdges || !g_bRenderNative || renderer->splitScreen) return pMain;
+    if (!pMain || pMain != scrbuf || renderer->hudW != 0 || renderer->hudH != 0) return pMain;
+    if (winw != XMAX || winh != YMAX || XMAX <= 0 || YMAX <= 0) return pMain;
+    if ((size_t)XMAX * (size_t)YMAX > SCRBUF_MAX_PIXELS) return pMain;
+    int iFrameW, iFrameH;
+    scene_render_gpu_get_viewport_size(renderer->gpu, &iFrameW, &iFrameH);
+    if ((long long)iFrameW * YMAX <= (long long)XMAX * iFrameH) return pMain;
+    if (!renderer->hudPanelBuf) {
+        renderer->hudPanelBuf = (uint8 *)malloc(SCRBUF_MAX_PIXELS);
+        if (!renderer->hudPanelBuf) return pMain;
+    }
+    memset(renderer->hudPanelBuf, 0, SCRBUF_MAX_PIXELS);
+    renderer->hudPanelSavedScreen = screen_pointer;
+    screen_pointer = renderer->hudPanelBuf;
+    renderer->hudPanelRedirected = true;
+    renderer->hudPanelUsed = true;
+    return renderer->hudPanelBuf;
+}
+
+void game_render_hud_panel_end(GameRenderer *renderer) {
+    if (!renderer || !renderer->hudPanelRedirected) return;
+    screen_pointer = renderer->hudPanelSavedScreen;
+    renderer->hudPanelRedirected = false;
+}
+
+/* See game_render.h. showmap (function.c) writes only through the pointer it
+ * is given (compout/line and its own marker pixels), not through screen_pointer
+ * or scrbuf, and is the last call of test_panel, so no redirect state is kept.
+ * It clips to winw x winh, which equal XMAX x YMAX while the panel layer is
+ * active (game_render_hud_panel_begin), so the layer has the panel layer's
+ * size and stride. */
+uint8 *game_render_hud_minimap_target(GameRenderer *renderer, uint8 *pPanel) {
+    if (!renderer || !renderer->hudPanelRedirected) return pPanel;
+    if (!pPanel || pPanel != renderer->hudPanelBuf) return pPanel;
+    if (!renderer->hudMinimapBuf) {
+        renderer->hudMinimapBuf = (uint8 *)malloc(SCRBUF_MAX_PIXELS);
+        if (!renderer->hudMinimapBuf) return pPanel;
+    }
+    memset(renderer->hudMinimapBuf, 0, SCRBUF_MAX_PIXELS);
+    renderer->hudMinimapUsed = true;
+    return renderer->hudMinimapBuf;
+}
+
 void game_render_flush_player_view(GameRenderer *renderer, int slot,
                                    int texW, int texH,
                                    int frameW, int frameH,
@@ -703,6 +775,20 @@ void game_render_reset_cinema_native(GameRenderer *renderer) {
     (void)renderer;
 }
 
+uint8 *game_render_hud_panel_begin(GameRenderer *renderer, uint8 *pMain) {
+    (void)renderer;
+    return pMain;
+}
+
+void game_render_hud_panel_end(GameRenderer *renderer) {
+    (void)renderer;
+}
+
+uint8 *game_render_hud_minimap_target(GameRenderer *renderer, uint8 *pPanel) {
+    (void)renderer;
+    return pPanel;
+}
+
 void game_render_flush_player_view(GameRenderer *renderer, int slot,
                                    int texW, int texH,
                                    int frameW, int frameH,
@@ -767,6 +853,25 @@ void game_render_draw_2p_divider(GameRenderer *renderer,
 #endif
 }
 
+#if !defined(IS_WASM)
+/* blankwindow(0, 0, 320, 200) (func2.c) applied to a HUD layer buffer. */
+static void game_render_darken_hud_layer(uint8 *pLayer) {
+    tPolyParams darkenPoly;
+    int iX2 = 320, iY2 = 200;
+    if (SVGA_ON) {
+        iX2 *= 2;
+        iY2 *= 2;
+    }
+    darkenPoly.vertices[0].x = iX2; darkenPoly.vertices[0].y = 0;
+    darkenPoly.vertices[1].x = 0;   darkenPoly.vertices[1].y = 0;
+    darkenPoly.vertices[2].x = 0;   darkenPoly.vertices[2].y = iY2;
+    darkenPoly.vertices[3].x = iX2; darkenPoly.vertices[3].y = iY2;
+    darkenPoly.iSurfaceType = SURFACE_FLAG_TRANSPARENT | 0x000003;
+    darkenPoly.uiNumVerts = 4;
+    POLYFLAT(pLayer, &darkenPoly);
+}
+#endif
+
 // Full-screen translucent black quad, matching SW's in-race pause-menu darken
 // effect (blankwindow() + shade-level-3 palette remap in func2.c's
 // display_paused()) -- SW's mechanism remaps whatever's already in scrbuf in
@@ -785,6 +890,15 @@ void game_render_draw_pause_darken(GameRenderer *renderer) {
     if (!renderer || renderer->mode != GAME_RENDER_GPU || !renderer->gpu) return;
     scene_render_gpu_set_particle_ndcz(renderer->gpu, 0.0f);
     scene_render_gpu_screen_quad_darken(renderer->gpu, 0.8f);
+    /* display_paused (called right after this, 3d.c game_copypic) darkens
+     * the HUD pixels already in scrbuf with blankwindow(0, 0, 320, 200),
+     * which in GPU mode includes the race panel and the minimap. When they
+     * are in layers of their own, the same polygon is applied to each layer,
+     * so they look the same as with the single HUD buffer. */
+    if (renderer->hudPanelUsed && renderer->hudPanelBuf)
+        game_render_darken_hud_layer(renderer->hudPanelBuf);
+    if (renderer->hudMinimapUsed && renderer->hudMinimapBuf)
+        game_render_darken_hud_layer(renderer->hudMinimapBuf);
 #endif
 }
 

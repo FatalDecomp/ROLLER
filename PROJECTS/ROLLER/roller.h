@@ -65,6 +65,7 @@ extern bool  g_bRenderStatsLog;  /* enable periodic drawcmd/vertex-count SDL_Log
 extern bool  g_bPickTextures;    /* debug: enable right-click surface pick (see "Pick Textures" checkbox) */
 extern bool  g_bPickTexturesPNG; /* debug: also save the picked tile/pair atlas region as a PNG next to the exe (see "Pick Textures as PNG" checkbox) */
 extern bool  g_bRenderNative;    /* widens the GPU's 3D camera to the real window's native aspect ratio (no bars), independent of the CINEMA cheat -- selected via the "(native)" Render Scale options rather than a separate checkbox (see debug_overlay.c) */
+extern bool  g_bHudEdges;        /* GPU only, with "(native)": the left and right HUD panel groups sit at the window edges (game_render_hud_edges_active) */
 extern bool  g_pendingClickQuery; /* right-click surface pick: set by event loop, cleared after render */
 extern float g_clickQueryNX;     /* normalised [0,1] click X within game viewport */
 extern float g_clickQueryNY;     /* normalised [0,1] click Y within game viewport */

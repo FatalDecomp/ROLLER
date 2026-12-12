@@ -3342,6 +3342,13 @@ static int InputParseDebugSetting(const char *szName, const char *szValue)
     return 1;
   }
 
+  if (InputStringEqualsNoCase(szName, "HudEdges")) {
+    if (!InputParseBoolSetting(szValue, &bValue))
+      return 0;
+    g_bHudEdges = bValue;
+    return 1;
+  }
+
   if (InputStringEqualsNoCase(szName, "Vsync")) {
     g_bVsync = !(InputStringEqualsNoCase(szValue, "Off") ||
                  InputStringEqualsNoCase(szValue, "0")   ||
@@ -3913,6 +3920,7 @@ void InputSaveConfig(void)
   fprintf(fp, "LodBias=%.2f\n", g_fLodBias);
   fprintf(fp, "RenderScale=%.2f\n", g_fRenderScale);
   fprintf(fp, "RenderNative=%s\n", g_bRenderNative ? "On" : "Off");
+  fprintf(fp, "HudEdges=%s\n", g_bHudEdges ? "On" : "Off");
   fprintf(fp, "AntiAliasing=%s\n",
           g_iAntiAliasing == 3 ? "8x" : g_iAntiAliasing == 2 ? "4x" :
           g_iAntiAliasing == 1 ? "2x" : "Off");

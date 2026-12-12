@@ -277,6 +277,7 @@ void scene_render_gpu_destroy(SceneRendererGPU *r)
     if (r->msaaDepthTex)  SDL_ReleaseGPUTexture(r->device, r->msaaDepthTex);
     if (r->hudOverlayTex) SDL_ReleaseGPUTexture(r->device, r->hudOverlayTex);
     if (r->hudXfer)       SDL_ReleaseGPUTransferBuffer(r->device, r->hudXfer);
+    scene_gpu_hud_panel_release(r);
     if (r->hudVertBuf)    SDL_ReleaseGPUBuffer(r->device, r->hudVertBuf);
     if (r->skyVertBuf) SDL_ReleaseGPUBuffer(r->device, r->skyVertBuf);
     if (r->skyVertXfer) SDL_ReleaseGPUTransferBuffer(r->device, r->skyVertXfer);
@@ -355,6 +356,8 @@ void scene_render_gpu_begin_frame(SceneRendererGPU *r)
     r->texParticleVertCount  = 0;
     r->texParticleRangeCount = 0;
     r->hudSrcBuf         = NULL;
+    r->hudPanel.srcBuf   = NULL;
+    r->hudMinimap.srcBuf = NULL;
     scene_gpu_debug_begin_frame();
     r->gpuFrameFailedThisFrame = false;
     r->cmdBuf = SDL_AcquireGPUCommandBuffer(r->device);
