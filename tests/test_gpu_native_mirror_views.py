@@ -207,7 +207,9 @@ class GpuNativeMirrorViewsTests(unittest.TestCase):
         self.assertEqual(squeeze(*native_viewport(1024, 768, 400), 640, 400), 1.0)
 
     def test_picture_keeps_sw_size_and_place_in_the_hud_area(self) -> None:
-        # SW layouts in the 640x400 frame: (x, width) of picture and border.
+        # SW layouts in the 640x400 frame: (x, width) passed by 3d.c; the
+        # border's outer edges are x and x+width+2, the picture's x+1 and
+        # x+width+1 (game_render_composite_mirror_pass, SW's geometry).
         layouts = {
             "rear mirror": (159, 320), "team-mate inset": (159, 320),
         }
@@ -219,7 +221,7 @@ class GpuNativeMirrorViewsTests(unittest.TestCase):
                 area_x, area_w = hud_area(render_w, render_h, 640, 400)
                 scale = area_w / 640.0  # render pixels per SW pixel in the HUD area
                 for name, (x, width) in layouts.items():
-                    for edge in (x - 2, x, x + width, x + width + 2):
+                    for edge in (x, x + 1, x + width + 1, x + width + 2):
                         with self.subTest(window=label, render_scale=rs, view=name, edge=edge):
                             gpu = composite_x(edge, 640, factor, render_w)
                             hud = area_x + edge * scale
@@ -227,8 +229,8 @@ class GpuNativeMirrorViewsTests(unittest.TestCase):
                             # pixel of renderW spread over the frame).
                             self.assertLess(abs(gpu - hud), 0.26)
                     with self.subTest(window=label, render_scale=rs, view=name, check="width"):
-                        gpu_w = (composite_x(x + width, 640, factor, render_w)
-                                 - composite_x(x, 640, factor, render_w))
+                        gpu_w = (composite_x(x + width + 1, 640, factor, render_w)
+                                 - composite_x(x + 1, 640, factor, render_w))
                         self.assertLess(abs(gpu_w - width * scale), 0.26)
 
 

@@ -421,11 +421,16 @@ void game_render_composite_mirror_pass(GameRenderer *renderer,
 
     scene_render_gpu_set_particle_ndcz(renderer->gpu, 0.0f);
 
-    /* Border: flat quad slightly larger than the picture, drawn first so the
-     * picture (drawn second, same z) paints over its middle. */
-    const int kBorder = 2;
-    float bl = (float)(screenX - kBorder), br = (float)(screenX + screenW + kBorder);
-    float bt = (float)(screenY - kBorder), bb = (float)(screenY + screenH + kBorder);
+    /* SW's geometry (the mirbuf copy loops in 3d.c updatescreen):
+     * (screenX, screenY) is the top-left pixel of a 1 px border around a
+     * screenW x screenH picture. The border covers pixels screenX to
+     * screenX+screenW+1 and screenY to screenY+screenH+1; the picture covers
+     * screenX+1 to screenX+screenW and screenY+1 to screenY+screenH. The
+     * quad edges below are the outer pixel edges (last pixel + 1).
+     * Border: flat quad over the whole area, drawn first so the picture
+     * (drawn second, same z) paints over all but the outer pixel ring. */
+    float bl = (float)screenX, br = (float)(screenX + screenW + 2);
+    float bt = (float)screenY, bb = (float)(screenY + screenH + 2);
     float bx[4] = { (br/ww*2.0f-1.0f) * fSqueezeX, (bl/ww*2.0f-1.0f) * fSqueezeX,
                     (bl/ww*2.0f-1.0f) * fSqueezeX, (br/ww*2.0f-1.0f) * fSqueezeX };
     float by[4] = { 1.0f-bt/wh*2.0f, 1.0f-bt/wh*2.0f, 1.0f-bb/wh*2.0f, 1.0f-bb/wh*2.0f };
@@ -436,8 +441,8 @@ void game_render_composite_mirror_pass(GameRenderer *renderer,
     /* Picture: v0/v1/v2/v3 = top-right/top-left/bottom-left/bottom-right
      * screen positions normally; swapping v0<->v1 and v2<->v3 flips which
      * screen corner samples which UV corner, i.e. mirrors the image. */
-    float l = (float)screenX, r = (float)(screenX + screenW);
-    float t = (float)screenY, b = (float)(screenY + screenH);
+    float l = (float)(screenX + 1), r = (float)(screenX + screenW + 1);
+    float t = (float)(screenY + 1), b = (float)(screenY + screenH + 1);
     float px[4], py[4];
     if (flipH) {
         px[0]=l; py[0]=t;  px[1]=r; py[1]=t;
